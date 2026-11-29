@@ -168,6 +168,42 @@ describe('processor', () => {
     expect(deps.commitOffsets).toHaveBeenCalledExactlyOnceWith([{ topic: TOPIC, partition: 0, offset: '8' }]);
   });
 
+  it('stop() also waits through an async afterWrite (the --slow-write-ms pause)', async () => {
+    let finishPause!: () => void;
+    const { processor, deps } = setup({
+      afterWrite: () => new Promise<void>((resolve) => (finishPause = resolve)),
+    });
+
+    const processing = processor.eachMessage({ partition: 0, message: message('create.json', '7') });
+    await new Promise((resolve) => setTimeout(resolve, 10)); // let the write finish; now in the pause
+    expect(deps.query).toHaveBeenCalledTimes(1);
+    let stopped = false;
+    const stopping = processor.stop().then(() => (stopped = true));
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(stopped).toBe(false); // still in the pause
+    expect(deps.commitOffsets).not.toHaveBeenCalled();
+
+    finishPause();
+    await stopping;
+    await processing;
+    expect(deps.commitOffsets).toHaveBeenCalledExactlyOnceWith([{ topic: TOPIC, partition: 0, offset: '8' }]);
+  });
+
+  it('exposes the in-flight offset while processing and clears it after', async () => {
+    let finishWrite!: () => void;
+    const { processor } = setup({
+      query: () => new Promise((resolve) => (finishWrite = () => resolve({ rowCount: 1 }))),
+    });
+
+    expect(processor.inFlightOffset).toBeNull();
+    const processing = processor.eachMessage({ partition: 0, message: message('create.json', '7') });
+    expect(processor.inFlightOffset).toBe('7');
+    finishWrite();
+    await processing;
+    expect(processor.inFlightOffset).toBeNull();
+  });
+
   it('traces received, applied and committed with the ids that link them to the source change', async () => {
     const { processor, deps } = setup();
 

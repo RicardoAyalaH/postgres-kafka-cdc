@@ -29,14 +29,19 @@ export interface ProcessorDeps {
    * waits for eachMessage to return, which would deadlock.
    */
   onFailure: (offset: string, err: unknown) => void;
-  /** Called after a write and before its commit. The crash test exits the process here. */
-  afterWrite?: (outcome: string) => void;
+  /**
+   * Called after a write and before its commit, and awaited. The crash test exits the
+   * process here; --slow-write-ms pauses here so a Ctrl+C lands mid-message.
+   */
+  afterWrite?: (outcome: string) => Promise<void> | void;
 }
 
 export interface Processor {
   eachMessage: (payload: { partition: number; message: Message }) => Promise<void>;
   /** Stops taking new messages and waits until the one in progress is committed or failed. */
   stop: () => Promise<void>;
+  /** Offset of the message being processed, or null between messages. */
+  readonly inFlightOffset: string | null;
   readonly counts: { applied: number; stale: number; tombstones: number };
 }
 
@@ -54,6 +59,7 @@ export function createProcessor(deps: ProcessorDeps): Processor {
   const counts = { applied: 0, stale: 0, tombstones: 0 };
   let stopping = false;
   let inFlight: Promise<void> | null = null;
+  let inFlightOffset: string | null = null;
 
   async function handle(partition: number, message: Message): Promise<void> {
     const value: unknown = message.value === null ? null : JSON.parse(message.value.toString('utf8'));
@@ -88,7 +94,7 @@ export function createProcessor(deps: ProcessorDeps): Processor {
       trace({ hop: 'dest.applied', ...ids, detail: { ...where, result: applied ? 'applied' : 'stale' } });
       outcome = `${mapped.op} id=${mapped.id} lsn=${mapped.lsn} tx=${mapped.txId} → ` +
         (applied ? 'applied' : 'stale, skipped by LSN guard');
-      afterWrite?.(`p${partition} offset ${message.offset}: ${outcome}`);
+      await afterWrite?.(`p${partition} offset ${message.offset}: ${outcome}`);
     }
 
     // The committed offset is the next one to read, so offset + 1. BigInt because Kafka
@@ -101,6 +107,9 @@ export function createProcessor(deps: ProcessorDeps): Processor {
 
   return {
     counts,
+    get inFlightOffset() {
+      return inFlightOffset;
+    },
 
     // Never throws. A throw makes the client queue a seek back to this message, and that
     // seek can run after disconnect() has started and crash the client ("Assignment can
@@ -109,6 +118,7 @@ export function createProcessor(deps: ProcessorDeps): Processor {
     // committed offset. (autoCommit is off, so the client never commits on its own.)
     async eachMessage({ partition, message }) {
       if (stopping) return; // not processed and not committed: redelivered next run
+      inFlightOffset = message.offset;
       inFlight = handle(partition, message);
       try {
         await inFlight;
@@ -117,6 +127,7 @@ export function createProcessor(deps: ProcessorDeps): Processor {
         onFailure(message.offset, err);
       } finally {
         inFlight = null;
+        inFlightOffset = null;
       }
     },
 

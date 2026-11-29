@@ -9,6 +9,10 @@
 //
 // Flags: --crash-after-write  fault injection for the crash test: exits right after the
 //                             first write of this run, before committing its offset.
+//        --slow-write-ms <n>  fault injection for the shutdown test: pauses n ms after
+//                             each write, before its commit, so a Ctrl+C lands while a
+//                             message is in flight. 1–9999: it must finish before the
+//                             10 s shutdown watchdog.
 import './check-node.ts'; // first: must run before the Kafka client loads its native binary
 import kafka from '@confluentinc/kafka-javascript';
 import pg from 'pg';
@@ -32,6 +36,42 @@ const BROKERS = (process.env.KAFKA_BROKERS ?? 'localhost:29092').split(',');
 // the beginning of the topic (fromBeginning below): a full replay.
 const GROUP_ID = requireEnv('CONSUMER_GROUP_ID');
 const CRASH_AFTER_WRITE = process.argv.includes('--crash-after-write');
+const SLOW_WRITE_MS = parseSlowWriteMs(process.argv);
+
+function parseSlowWriteMs(argv: string[]): number | null {
+  const i = argv.indexOf('--slow-write-ms');
+  if (i === -1) return null;
+  const raw = argv[i + 1];
+  const ms = Number(raw);
+  if (!Number.isInteger(ms) || ms < 1 || ms > 9999) {
+    throw new Error(`--slow-write-ms needs an integer from 1 to 9999 (below the 10 s shutdown watchdog), got ${raw}`);
+  }
+  if (argv.includes('--crash-after-write')) {
+    throw new Error('--slow-write-ms and --crash-after-write are separate tests; use one');
+  }
+  return ms;
+}
+
+function afterWriteHook(): ((outcome: string) => Promise<void> | void) | undefined {
+  if (CRASH_AFTER_WRITE) {
+    return (outcome) => {
+      // Simulated crash in the at-least-once window: written but not committed. A plain
+      // exit skips disconnect(), so the broker also sees a dead member, as in a real crash.
+      console.error(`${outcome}; --crash-after-write: exiting before commit`);
+      process.exit(1);
+    };
+  }
+  if (SLOW_WRITE_MS !== null) {
+    const ms = SLOW_WRITE_MS;
+    return async (outcome) => {
+      // A timer, not a blocking sleep: the event loop stays free, so a SIGINT handler runs
+      // during the pause and shutdown has to wait for this message.
+      console.log(`${outcome}; --slow-write-ms: pausing ${ms} ms before commit`);
+      await new Promise((resolve) => setTimeout(resolve, ms));
+    };
+  }
+  return undefined;
+}
 
 const trace = createTraceWriter('consumer');
 
@@ -79,14 +119,7 @@ const processor = createProcessor({
   trace,
   log: (line) => console.log(line),
   onFailure: (offset, err) => fail(offset, err),
-  afterWrite: CRASH_AFTER_WRITE
-    ? (outcome) => {
-        // Simulated crash in the at-least-once window: written but not committed. A plain
-        // exit skips disconnect(), so the broker also sees a dead member, as in a real crash.
-        console.error(`${outcome}; --crash-after-write: exiting before commit`);
-        process.exit(1);
-      }
-    : undefined,
+  afterWrite: afterWriteHook(),
 });
 
 // ---------- Shutdown ----------
@@ -96,7 +129,11 @@ let stopping = false;
 async function shutdown(reason: string, exitCode: number): Promise<void> {
   if (stopping) return;
   stopping = true;
-  console.log(`consumer: stopping (${reason})`);
+  const waitingFor = processor.inFlightOffset;
+  console.log(
+    `consumer: stopping (${reason})` +
+      (waitingFor === null ? ', no message in flight' : `, waiting for offset ${waitingFor} to finish`),
+  );
   // Watchdog: if a clean close hangs, exit anyway. Correctness doesn't depend on it (the
   // committed offset is already right); the cost is that the broker only drops this member
   // after its session timeout, so the next start waits for the partition.
