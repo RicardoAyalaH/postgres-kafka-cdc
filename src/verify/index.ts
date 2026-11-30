@@ -7,6 +7,8 @@
 //
 // Usage: npm run verify -- [--timeout-ms 30000] [--interval-ms 2000] [--json]
 // Exit code: 0 converged, 1 not converged before the timeout, 2 bad arguments.
+// No attempt starts after the timeout, but one already running finishes, and each reading
+// may take up to READ_TIMEOUT_MS: a run can last up to about timeout + 5 s.
 // With --json, stdout carries only the final result as one JSON object; progress goes to
 // stderr. Call it with `node` or `npm run --silent` so npm's banner doesn't precede it.
 import '../consumer/check-node.ts'; // first: must run before the Kafka client loads its native binary
@@ -111,12 +113,23 @@ async function read<T>(fn: () => Promise<T>): Promise<Reading<T>> {
   try {
     return { ok: true, value: await fn() };
   } catch (err) {
-    return { ok: false, error: (err as Error).message || String(err) };
+    return { ok: false, error: describeError(err) };
   }
+}
+
+/** The message plus its cause: fetch reports "fetch failed" and puts the reason (e.g. ECONNREFUSED) in `cause`. */
+function describeError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const cause = err.cause as { code?: string; message?: string } | undefined;
+  const reason = cause?.code ?? cause?.message;
+  return reason ? `${err.message} (${reason})` : err.message || String(err);
 }
 
 async function readConnector(): Promise<ConnectorStatus> {
   const res = await fetch(`${CONNECT_URL}/connectors/${CONNECTOR}/status`, { signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
+  // Observed for a few seconds after Connect restarts: REST is up but the worker has not
+  // yet read the connector configs back from its Kafka topic.
+  if (res.status === 404) throw new Error(`connector ${CONNECTOR} not found (not registered, or Connect still loading its configs)`);
   if (!res.ok) throw new Error(`HTTP ${res.status} from Connect REST`);
   return (await res.json()) as ConnectorStatus;
 }
@@ -138,6 +151,14 @@ async function readOffsets(): Promise<OffsetsReading> {
     adminConnected = true;
   }
   const ends = await admin.fetchTopicOffsets(TOPIC, { timeout: READ_TIMEOUT_MS, isolationLevel: kafka.KafkaJS.IsolationLevel.READ_UNCOMMITTED });
+  // Observed while the broker is starting (the port accepts, then hangs up): this call
+  // returns offset -1 instead of failing. Calling fetchOffsets right after that crashed
+  // the process with a segfault in the client's native code (5 of 5 runs; root cause not
+  // identified), so stop here and let the next attempt retry.
+  const unknown = ends.filter((e) => BigInt(e.high) < 0n);
+  if (unknown.length > 0) {
+    throw new Error(`log end offset unknown for partition ${unknown.map((e) => e.partition).join(', ')} (broker not ready?)`);
+  }
   const groups = await admin.fetchOffsets({ groupId: GROUP_ID, topics: [TOPIC], timeout: READ_TIMEOUT_MS });
   return {
     ends: ends.map((e) => ({ partition: e.partition, high: e.high })),

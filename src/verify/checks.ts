@@ -79,6 +79,10 @@ export function checkConsumerLag(reading: Reading<OffsetsReading>, groupId: stri
   // Driven by the topic's partitions, not by the group's commits: a group that never
   // committed (or a mistyped group id) returns no entries at all, which must not read as lag 0.
   for (const end of ends) {
+    // The client returns -1 when it has no broker metadata yet (observed during broker startup).
+    if (BigInt(end.high) < 0n) {
+      return { name: 'consumer-lag', ok: false, expected, actual: `log end offset unknown for partition ${end.partition} (broker not ready?)` };
+    }
     const commit = committed.find((c) => c.partition === end.partition);
     // An unknown group was observed to return no entries. A known group without a commit
     // for one partition returns offset -1 in KafkaJS (from memory, not observed here);

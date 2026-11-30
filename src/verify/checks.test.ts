@@ -89,6 +89,12 @@ describe('checkConsumerLag', () => {
     expect(r.actual).toBe('lag 1');
   });
 
+  // Observed during broker startup: fetchTopicOffsets returns -1 instead of failing.
+  it('fails when the log end offset is unknown (-1), instead of reporting a negative lag', () => {
+    const r = checkConsumerLag(ok({ ends: [{ partition: 0, high: '-1' }], committed: [{ partition: 0, offset: '137' }] }), 'g');
+    expect(r).toMatchObject({ ok: false, actual: 'log end offset unknown for partition 0 (broker not ready?)' });
+  });
+
   it('fails when the topic has no partitions', () => {
     expect(checkConsumerLag(ok({ ends: [], committed: [] }), 'g').ok).toBe(false);
   });
