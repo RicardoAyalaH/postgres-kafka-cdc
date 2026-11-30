@@ -14,6 +14,7 @@
     "slot-monitor": "node --env-file=.env src/slot-monitor/index.ts",
     "consumer": "node --env-file=.env src/consumer/index.ts",
     "trace": "node src/trace-cli/index.ts",
+    "verify": "node --env-file=.env src/verify/index.ts",
     "test": "vitest run --exclude \"**/*.db.test.ts\"",
     "test:db": "vitest run src/consumer/mapping.db.test.ts"
   },
