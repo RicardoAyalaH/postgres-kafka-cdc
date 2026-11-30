@@ -1,8 +1,9 @@
 # postgres-kafka-cdc
 
 > **Work in progress.** This is a learning project, not a production system.
-> The capture half of the pipeline (Postgres → Debezium → Kafka) works. The consumer,
-> the destination writes and the dashboard are not built yet. See [Status](#status).
+> The pipeline works end to end: Postgres → Debezium → Kafka → TypeScript consumer →
+> destination Postgres, with idempotent writes. Latency measurement and the dashboard are
+> not built yet. See [Status](#status).
 
 A local change-data-capture (CDC) pipeline. It streams row-level changes from one
 PostgreSQL database to another in near real time, by reading the source database's
@@ -14,8 +15,8 @@ flowchart LR
     src -- "replication slot<br/>debezium_orders" --> dbz["Kafka Connect<br/>+ Debezium Postgres connector"]
     dbz --> kafka[["Kafka 4.3<br/>topic shop.public.orders"]]
     mon["Slot monitor<br/>(npm run slot-monitor)"] -. polls .-> src
-    kafka -.-> consumer["TypeScript consumer<br/>(planned)"]
-    consumer -.-> dest[("dest-db<br/>Postgres 17")]
+    kafka -- "group cdc-dest-orders<br/>commit after each write" --> consumer["TypeScript consumer<br/>(npm run consumer)"]
+    consumer -- "LSN-guarded upserts<br/>as cdc_consumer" --> dest[("dest-db<br/>Postgres 17")]
     consumer -.-> dash["React dashboard over SSE<br/>(planned)"]
 ```
 
@@ -33,15 +34,17 @@ Solid lines are built and verified; dashed lines are planned.
 | Replication slot monitor | Built |
 | Captured Debezium events as test fixtures | Saved in `fixtures/debezium/` |
 | Destination schema with per-row LSN guard and soft deletes | Built |
-| Mapping of each Debezium event to one guarded SQL statement | Built. Unit-tested against the fixtures and tested against `dest-db` (replay, out-of-order, delete). Not yet called by a consumer. |
-| Consumer writing to the destination idempotently | Planned |
-| Latency measurement (p50/p95) | Planned. No numbers yet. |
+| Mapping of each Debezium event to one guarded SQL statement | Built. Unit-tested against the fixtures and tested against `dest-db` (replay, out-of-order, delete). |
+| Consumer writing to the destination idempotently | Built. Verified with a crash between write and commit, a full replay, Ctrl+C under load and mid-write, and dest-db down. See [Findings](#findings). |
+| Per-change trace timelines (`npm run trace`) | Built |
+| CI (typecheck, unit tests, DB tests) | Built. Doesn't start Kafka or Debezium yet. |
+| Latency measurement (p50/p95) | Planned. No percentiles yet; see the single-run polling finding below. |
 | React dashboard | Planned |
 
 ## Prerequisites
 
 - Docker with Docker Compose v2
-- Node.js 24, for the scripts that run on the host (generator, slot monitor). The version
+- Node.js 24, for the scripts that run on the host (consumer, generator, slot monitor). The version
   is pinned in `.node-version`, which version managers such as fnm or nvm read. Node 24
   rather than the newer Node 26 LTS, because the Kafka client used by the consumer ships
   prebuilt native binaries only up to Node 24 (as of `@confluentinc/kafka-javascript` 1.11.0).
@@ -76,6 +79,11 @@ Debezium connector from `connect/source-orders.json` and exits. It uses
 safe on every `up`. (`docker compose up --wait` is not used because Compose treats a
 container that exits on purpose as a failure.)
 
+The Compose file sets the project name (`name: postgres-kafka-cdc`), so commands and
+volume names don't depend on the folder you cloned into. The flip side: a second copy of
+the repo on the same machine would share the first copy's volumes. To run a second copy,
+pass a project name of its own to every command, e.g. `docker compose -p cdc-copy up -d`.
+
 **3. Check that the connector is running.** Registration happens after Connect's health
 check passes, so give it a moment, then:
 
@@ -89,14 +97,44 @@ registration job said: `docker compose logs connect-register`.
 On first start, Debezium creates the replication slot `debezium_orders`, takes a
 snapshot of the rows already in `orders`, then streams new changes.
 
-**4. Install the Node dependencies and make some changes.**
+**4. Install the Node dependencies.**
 
 ```sh
 npm install
+```
+
+**5. Start the consumer** in a second terminal:
+
+```sh
+npm run consumer
+```
+
+It joins the consumer group `cdc-dest-orders`. A new group has no committed offset, so it
+starts from the beginning of the topic and applies everything Debezium has captured,
+printing one line per message (`applied`, `stale, skipped by LSN guard`, or `tombstone`).
+Leave it running. Stop it with Ctrl+C: it finishes the message in progress, commits it,
+leaves the group and exits. Restarting resumes from the last committed offset.
+
+**6. Make some changes** in the first terminal:
+
+```sh
 npm run generate -- --count 20 --seed 1 --delay-ms 250
 ```
 
-**5. Watch the events arrive.** Either read the topic from the start with Kafka's
+The consumer prints each change shortly after its commit: in one measured run, 0.3 to
+0.8 s (see [Findings](#findings) for where that time goes).
+
+**7. Compare source and destination.** With the default `.env` values:
+
+```sh
+docker compose exec source-db psql -U cdc_source -d shop -c "select id, status, amount from orders order by id"
+docker compose exec dest-db psql -U cdc_dest -d shop_replica -c "select id, status, amount from orders_live order by id"
+```
+
+`orders_live` is a view that hides deleted rows. The `orders` table under it keeps them as
+markers (`deleted = true`) together with the LSN of the change that deleted them.
+
+**8. Optional: watch the events in Kafka.** Either read the topic from the start with Kafka's
 console consumer:
 
 ```sh
@@ -115,14 +153,17 @@ docker compose --profile tools up -d
 
 Then open <http://localhost:8080>. The UI is configured read-only.
 
-**6. Optional: watch the replication slot.**
+**9. Optional: watch the replication slot and the trace.**
 
 ```sh
 npm run slot-monitor
+npm run trace -- --last 5
 ```
 
-It prints the slot's state every 2 seconds and appends it to `logs/trace.jsonl`. Stop it
-with Ctrl+C.
+The slot monitor prints the slot's state every 2 seconds and appends it to
+`logs/trace.jsonl`; stop it with Ctrl+C. `npm run trace` prints, for each recent change,
+when it was committed in the source, processed by Debezium, written to Kafka, received,
+applied and committed by the consumer.
 
 **Stop or reset.** `docker compose down` stops everything and keeps the data.
 `docker compose down -v` also deletes all volumes, Kafka's included, so the next `up`
@@ -137,7 +178,7 @@ longer exists (see Known limitations).
 | Service | Image | Host port | Purpose |
 |---|---|---|---|
 | `source-db` | `postgres:17` | 5433 | System of record. `wal_level=logical` makes its WAL decodable into row changes. |
-| `dest-db` | `postgres:17` | 5434 | Where the consumer will apply changes. Plain Postgres. |
+| `dest-db` | `postgres:17` | 5434 | Where the consumer applies changes. Plain Postgres. |
 | `kafka` | `apache/kafka:4.3.1` | 29092 | Single broker that also acts as its own KRaft controller. |
 | `connect` | `quay.io/debezium/connect:3.7.1.Final` | 8083 | Kafka Connect runtime with Debezium's connector plugins. Stores its configs, offsets and statuses in Kafka topics, not on disk. |
 | `connect-register` | same image as `connect` | none | One-shot job: sends the connector config to Connect, then exits. Reuses the Connect image because it already includes `curl`. |
@@ -183,7 +224,10 @@ the tests can't drift from the replica's schema or privileges.
 | `db/dest/init/` | Destination schema: the `orders` replica with `source_lsn` and `deleted` columns, and the `orders_live` view that hides deleted rows; the consumer's role. |
 | `src/generator/` | Seeded generator of inserts, updates and deletes. The same seed on the same starting data gives the same operations. |
 | `src/slot-monitor/` | Polls `pg_replication_slots` and records lag and retained WAL in bytes. |
+| `src/consumer/index.ts` | The consumer's wiring: config, the `pg` pool, the Kafka client, signal handling and shutdown, fault-injection flags. |
+| `src/consumer/processor.ts` | Per-message logic: map, write, then commit. Takes the database query and the offset commit as functions, so its ordering rules are unit-tested with fakes (`processor.test.ts`). |
 | `src/consumer/mapping.ts` | Turns one Debezium event into one SQL statement: an LSN-guarded upsert for snapshot reads, inserts and updates, an LSN-guarded soft delete for deletes, nothing for tombstones. Throws on anything else, so the replica never silently diverges. |
+| `src/trace-cli/` | `npm run trace`: joins the trace entries of all processes into one timeline per change (`timeline.ts`, unit-tested). |
 | `src/shared/trace.ts` | Shared trace format: one JSON line per pipeline hop, in `logs/trace.jsonl` (git-ignored). Changes are linked across hops by Postgres transaction id and WAL position (LSN). |
 | `fixtures/debezium/` | Real Debezium messages (snapshot read, create, update, delete, tombstone) used as test inputs. `src/consumer/fixtures.test.ts` checks the format assumptions the consumer relies on. |
 
@@ -193,7 +237,7 @@ the tests can't drift from the replica's schema or privileges.
 |---|---|
 | `npm run generate -- --count N --seed S --delay-ms D` | Makes N changes to `orders`, one transaction each, and logs each commit to the trace |
 | `npm run slot-monitor -- --interval-ms 2000 --slot debezium_orders` | Polls the replication slot until Ctrl+C |
-| `npm run consumer` | Reads `shop.public.orders` (group `CONSUMER_GROUP_ID`) and applies each change to `dest-db`, committing the offset after each write. Stops on any error without committing; restart it to resume. Writes `consumer.received`, `dest.applied` (applied or stale) and `consumer.committed` to the trace. `--crash-after-write` is fault injection for the crash test: it exits after the first write, before the commit. |
+| `npm run consumer` | Reads `shop.public.orders` (group `CONSUMER_GROUP_ID`) and applies each change to `dest-db`, committing the offset after each write. Stops on any error without committing; restart it to resume. Writes `consumer.received`, `dest.applied` (applied or stale) and `consumer.committed` to the trace. Fault injection: `--crash-after-write` exits after the first write, before its commit (crash test); `--slow-write-ms N` pauses N ms (1–9999) after each write, before its commit, so a Ctrl+C lands while a message is in flight (shutdown test). |
 | `npm run trace -- --tx T --last N` | Prints per-change timelines from `logs/trace.jsonl`: source commit, Debezium, Kafka record, then each consumer attempt (received, applied or stale, committed). Redeliveries show as further attempts. Changes are told apart by transaction id, LSN and WAL commit time, so ids that repeat after `docker compose down -v` don't merge. Times come from three clocks (source-db, Kafka Connect, host), so differences include any offset between them. |
 | `npm test` | Runs the unit tests (Vitest). No Docker needed. |
 | `npm run test:db` | Runs the mapped SQL against the test database on `dest-db` (`DEST_TEST_POSTGRES_DB`), connected as `cdc_consumer` (needs `docker compose up -d dest-db`). Each test runs in a transaction that is rolled back, so the database stays empty; the run refuses to start if it isn't, or if it's pointed at the replica. |
@@ -233,6 +277,99 @@ Short versions for now; fuller explanations will come as the project is finished
   go backwards (and deleted rows reappear) while the replay runs.
 - **Own consumer instead of a ready-made sink connector**, because idempotent writes, offset
   commits and tombstone handling are what this project is meant to teach.
+- **Commit the offset after every write, never before.** A crash between the two
+  redelivers the message (at-least-once), and the LSN guard turns the redelivery into a
+  no-op. Committing first would make a crash lose the change instead (at-most-once).
+  Rejected for now: batching commits, which costs fewer round trips but widens the
+  redelivery window; per-message cost hasn't been measured yet.
+- **Any failure stops the consumer without committing.** That covers a failed write, a
+  failed commit, and an event the mapping doesn't recognise. Restarting resumes from the
+  last committed offset. Rejected: skipping the message or retrying it in place. Skipping
+  silently diverges the replica. Retrying in place needs backoff and poison-message
+  handling, which this project doesn't have yet.
+- **The message handler never throws.** When the Kafka client's handler throws, the client
+  queues a seek back to that message, and that seek can run after shutdown has started
+  (see Findings). The handler instead records the failure and the process exits.
+- **KIP-848 consumer group protocol** (`group.protocol=consumer`). The broker assigns
+  partitions and tracks liveness, so session timeout and heartbeat are broker settings
+  (`group.consumer.session.timeout.ms`, 45 s by default) and aren't set in the client.
+- **`@confluentinc/kafka-javascript`** (librdkafka wrapped as a native add-on) as the Kafka
+  client. Rejected: KafkaJS, which is no longer maintained. The cost is the native binary,
+  which is why Node is pinned to 24.
+
+## Findings
+
+Everything below was observed on this stack (Docker Desktop on Windows 11). Times are
+single runs, not benchmarks. Times that compare two components come from different
+clocks (source-db container, Kafka Connect container, host), so they include any offset
+between them.
+
+**A crash between write and commit is harmless.** With `--crash-after-write`, the
+consumer wrote offset 45 and exited before committing it. On restart, Kafka redelivered
+offset 45. The guard skipped it as stale (0 rows changed), and 46–47 applied. Source and
+destination checksums matched afterwards.
+
+**A crashed consumer blocks its partition for about 45 s; a clean exit doesn't.** After
+the crash above, the restarted consumer got no messages for about 45 s, until the broker
+dropped the dead member (`group.consumer.session.timeout.ms=45000`, the broker default).
+After Ctrl+C under load (30 changes, 200 ms apart), the broker logged "left the consumer
+group" 0.44 s after the last commit. The restarted consumer received the next offset 16 ms
+after joining. Offsets 48–82 were each received exactly once: 30 applied, 5 tombstones,
+0 stale.
+
+**Ctrl+C waits for the message in flight.** With `--slow-write-ms 3000`, Ctrl+C arrived
+while offset 87 was written but not committed. The consumer logged `stopping (SIGINT),
+waiting for offset 87 to finish`, committed it 3.0 s after the write, and left the group;
+the broker logged the leave 4 ms after that commit. The restart began at offset 88, with no
+stale redelivery.
+
+**Throwing from the message handler hung the consumer.** In an early version, a write
+failed while `dest-db` was stopped and the handler threw. The client's queued seek-back then
+ran after `disconnect()` had started, failed with "Assignment can only be called while
+connected", and left the process hung. The handler now never throws (see Design notes).
+With `dest-db` down, the consumer now logs the failure, commits nothing, and exits.
+
+**Snapshot rows all share one LSN.** The six rows Debezium read in its initial snapshot
+(offsets 0–5) all carry `lsn=26819432` and `txId=773`, the snapshot's own position. A
+pipeline-wide "skip anything not newer than the last LSN applied" check would have dropped
+five of them. The per-row guard compares each row only with its own last LSN, so equal LSNs
+across rows don't matter.
+
+**A full replay converges.** After the destination volume was rebuilt, the consumer group
+was reset to the earliest offset. The consumer replayed 48 messages in about 12 s (46
+applied, 2 tombstones), and the checksums matched, delete markers included.
+
+**Most of the latency is Debezium's polling interval.** The generator committed one
+change every ~217 ms, but the consumer received them in bursts about 10 ms apart. The trace
+shows which hop groups them. Debezium's own timestamps (`ts_ms`) were already grouped about
+510 ms apart, while the WAL commit times weren't. That matches Debezium's
+`poll.interval.ms` (default 500 ms; we don't set it). The Kafka producer in Connect has
+`linger.ms = 5`, too small to matter. Same load (30 changes) with the interval set
+temporarily to 100 ms:
+
+| `poll.interval.ms` | WAL commit → Debezium | Debezium → Kafka record | WAL commit → Kafka record |
+|---|---|---|---|
+| 500 (default) | 4–491 ms | 206–324 ms | median 532 ms (210–780) |
+| 100 | 11–100 ms | 2–102 ms | median 113 ms (26–185) |
+
+Both delays shrank with the setting. That fits two stages that each wait up to the poll
+interval when idle; that's an inference from the numbers, not from Debezium's code. The
+connector keeps the default for now. Lowering it trades idle wake-ups for latency, and
+that choice belongs with the latency measurement.
+
+**Connect's status API said RUNNING through a database outage.** During
+`docker compose restart source-db`, Debezium lost its replication connection, logged
+"Retry 1 of unlimited retries", and restarted itself after a 10 s backoff. The replication
+slot's positions were unchanged. Throughout, `GET /connectors/source-orders/status`
+reported the connector and task as `RUNNING`, so it can't serve as a health check. The slot
+monitor kept running, reported `the database system is shutting down` while Postgres
+stopped, then the slot as `INACTIVE` for 9 s until Debezium reconnected.
+
+**The slot's lag trails delivery by up to a minute.** In a fresh stack, after 20 changes
+had all reached the consumer, the slot still showed 300,192 bytes of lag. It dropped to
+1,176 bytes when Connect logged "Committing offsets for 20 acknowledged messages".
+Debezium confirms a position to Postgres only when Connect saves its offsets, which it does
+every 60 s by default. So a nonzero slot lag doesn't mean events are stuck.
 
 ## Known limitations
 
@@ -240,9 +377,27 @@ These are the ones found so far; more will be added as the project grows.
 
 - **Single Kafka broker, replication factor 1.** Losing the broker's volume loses the data.
   Fine locally, not durable.
-- **At-least-once delivery.** Kafka Connect saves Debezium's position every 60 seconds by
-  default, so a crash can resend up to about a minute of events. The consumer will have to
-  be idempotent; that isn't built yet.
+- **At-least-once delivery, twice.** Kafka Connect saves Debezium's position every 60
+  seconds, so a Connect crash can resend up to about a minute of events. The consumer
+  commits after each write, so a consumer crash resends one message. Both are absorbed by
+  the LSN guard; nothing gives exactly-once.
+- **Stopping on failure means a person restarts the consumer.** It runs on the host with
+  no supervisor or restart policy, so after a failure it stays down until it's restarted.
+  A crash also blocks the partition for about 45 s (see Findings).
+- **Per-message commits haven't been measured** for throughput; the runs so far are tens
+  of messages.
+- **On Windows, only Ctrl+C in a real console shuts down cleanly.** `SIGTERM` sent from Git
+  Bash or `Stop-Process` ends the process immediately, like a crash. In PowerShell the prompt
+  can come back before the consumer has finished its shutdown output. The consumer still
+  finishes; its last lines just print over the prompt.
+- **A quiet table makes Postgres keep WAL.** Debezium only confirms positions of changes it
+  streams, and heartbeats (`heartbeat.interval.ms`) are off by default. So WAL written for
+  other reasons (checkpoints, other tables) isn't released until the next change to `orders`.
+  The idle lag stayed between 280 and 720 bytes here. That's an inference from the slot
+  monitor's readings; Debezium's code hasn't been checked.
+- **The pre-commit hook checks the working tree**, not the staged snapshot, so unstaged
+  edits can make it pass or fail. CI checks the actual commit.
+- **CI doesn't load the Kafka client**, so a missing native binary on Linux wouldn't fail it.
 - **Large messages.** Every message carries its full schema. In the saved `create` fixture
   the schema takes 2,912 bytes and the row data 613 bytes (compact JSON).
 - **Snapshot events can't be traced to the transaction that wrote the row.** Their
