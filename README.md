@@ -37,6 +37,7 @@ Solid lines are built and verified; dashed lines are planned.
 | Mapping of each Debezium event to one guarded SQL statement | Built. Unit-tested against the fixtures and tested against `dest-db` (replay, out-of-order, delete). |
 | Consumer writing to the destination idempotently | Built. Verified with a crash between write and commit, a full replay, Ctrl+C under load and mid-write, and dest-db down. See [Findings](#findings). |
 | Per-change trace timelines (`npm run trace`) | Built |
+| Convergence check (`npm run verify`) | Built. Checks connector status, slot, consumer lag and a source/destination checksum. Run against a lagging consumer and with Connect and Kafka stopped. |
 | CI (typecheck, unit tests, DB tests) | Built. Doesn't start Kafka or Debezium yet. |
 | Latency measurement (p50/p95) | Planned. No percentiles yet; see the single-run polling finding below. |
 | React dashboard | Planned |
@@ -124,7 +125,19 @@ npm run generate -- --count 20 --seed 1 --delay-ms 250
 The consumer prints each change shortly after its commit: in one measured run, 0.3 to
 0.8 s (see [Findings](#findings) for where that time goes).
 
-**7. Compare source and destination.** With the default `.env` values:
+**7. Check that the destination has caught up:**
+
+```sh
+npm run verify
+```
+
+It retries every 2 s for up to 30 s and ends with `CONVERGED` (exit code 0) once the
+connector and its task are running, the replication slot is active, the consumer has no
+lag and both tables have the same rows (count and md5 checksum). Otherwise it prints
+`NOT CONVERGED` with each failing check and exits with 1. `--json` prints the result as
+JSON for scripts.
+
+To look at the rows yourself, with the default `.env` values:
 
 ```sh
 docker compose exec source-db psql -U cdc_source -d shop -c "select id, status, amount from orders order by id"
@@ -192,7 +205,7 @@ Each process logs in with only the access it needs:
 |---|---|---|
 | owner (`SOURCE_POSTGRES_USER`) | everything; owns the table and the publication | init scripts, the change generator |
 | `debezium` | `LOGIN`, `REPLICATION`, `SELECT` on `orders` only | Debezium |
-| `cdc_monitor` | member of `pg_monitor`: reads replication views; no table access | slot monitor |
+| `cdc_monitor` | member of `pg_monitor` (reads replication views) and `SELECT` on `orders`; can't write | slot monitor, `npm run verify` |
 
 The publication `cdc_publication` (only `public.orders`) is created by the owner, and
 Debezium is configured not to create one. Debezium's password is not in the connector
@@ -228,6 +241,7 @@ the tests can't drift from the replica's schema or privileges.
 | `src/consumer/processor.ts` | Per-message logic: map, write, then commit. Takes the database query and the offset commit as functions, so its ordering rules are unit-tested with fakes (`processor.test.ts`). |
 | `src/consumer/mapping.ts` | Turns one Debezium event into one SQL statement: an LSN-guarded upsert for snapshot reads, inserts and updates, an LSN-guarded soft delete for deletes, nothing for tombstones. Throws on anything else, so the replica never silently diverges. |
 | `src/trace-cli/` | `npm run trace`: joins the trace entries of all processes into one timeline per change (`timeline.ts`, unit-tested). |
+| `src/verify/` | `npm run verify`: fetches the readings (`index.ts`) and applies the pass/fail rules (`checks.ts`, unit-tested). |
 | `src/shared/trace.ts` | Shared trace format: one JSON line per pipeline hop, in `logs/trace.jsonl` (git-ignored). Changes are linked across hops by Postgres transaction id and WAL position (LSN). |
 | `fixtures/debezium/` | Real Debezium messages (snapshot read, create, update, delete, tombstone) used as test inputs. `src/consumer/fixtures.test.ts` checks the format assumptions the consumer relies on. |
 
@@ -239,6 +253,7 @@ the tests can't drift from the replica's schema or privileges.
 | `npm run slot-monitor -- --interval-ms 2000 --slot debezium_orders` | Polls the replication slot until Ctrl+C |
 | `npm run consumer` | Reads `shop.public.orders` (group `CONSUMER_GROUP_ID`) and applies each change to `dest-db`, committing the offset after each write. Stops on any error without committing; restart it to resume. Writes `consumer.received`, `dest.applied` (applied or stale) and `consumer.committed` to the trace. Fault injection: `--crash-after-write` exits after the first write, before its commit (crash test); `--slow-write-ms N` pauses N ms (1–9999) after each write, before its commit, so a Ctrl+C lands while a message is in flight (shutdown test). |
 | `npm run trace -- --tx T --last N` | Prints per-change timelines from `logs/trace.jsonl`: source commit, Debezium, Kafka record, then each consumer attempt (received, applied or stale, committed). Redeliveries show as further attempts. Changes are told apart by transaction id, LSN and WAL commit time, so ids that repeat after `docker compose down -v` don't merge. Times come from three clocks (source-db, Kafka Connect, host), so differences include any offset between them. |
+| `npm run verify -- --timeout-ms 30000 --interval-ms 2000 --json` | Read-only. Polls until the pipeline has converged: connector and task `RUNNING` (Connect REST), slot active, consumer lag 0 on every partition (Kafka admin API), and source `orders` equal to destination `orders_live` (row count and md5). Exit code 0 converged, 1 not converged, 2 bad arguments. Each check reports expected and actual values; a reading that fails (service down) fails its check without stopping the others. A run can last up to about the timeout plus 5 s, because an attempt already started finishes. With `--json`, stdout carries only the result; use `npm run --silent` so npm's banner doesn't precede it. |
 | `npm test` | Runs the unit tests (Vitest). No Docker needed. |
 | `npm run test:db` | Runs the mapped SQL against the test database on `dest-db` (`DEST_TEST_POSTGRES_DB`), connected as `cdc_consumer` (needs `docker compose up -d dest-db`). Each test runs in a transaction that is rolled back, so the database stays empty; the run refuses to start if it isn't, or if it's pointed at the replica. |
 | `npm run typecheck` | Type-checks with `tsc`. Node runs the `.ts` files directly by stripping types, so there is no build step. |
@@ -363,7 +378,28 @@ that choice belongs with the latency measurement.
 slot's positions were unchanged. Throughout, `GET /connectors/source-orders/status`
 reported the connector and task as `RUNNING`, so it can't serve as a health check. The slot
 monitor kept running, reported `the database system is shutting down` while Postgres
-stopped, then the slot as `INACTIVE` for 9 s until Debezium reconnected.
+stopped, then the slot as `INACTIVE` for 9 s until Debezium reconnected. With Kafka stopped,
+the status also stayed `RUNNING`. After Kafka started again, the pipeline converged without
+restarting Connect.
+
+**After a Connect restart, the connector is missing for a moment.** `npm run verify` polled
+every 2 s during `docker compose start connect`. Until 22 s every request failed (`fetch
+failed`; that run didn't yet print the cause); at 24.6 s it answered `404` for `source-orders`, because the worker hadn't yet
+read the connector configs back from its Kafka topic; at 26.7 s everything passed again,
+the slot active once more. So a 404 right after a restart doesn't mean the connector is
+gone.
+
+**The Kafka client crashed while the broker was starting.** Started within seconds of
+`docker compose start kafka`, the first version of `npm run verify` died with a segfault
+(exit code 139, no output). A script with only the admin calls narrowed it down: while
+the broker is starting, the port accepts connections and closes them immediately
+(`POLLHUP` in the client's debug log), and `fetchTopicOffsets` returned offset `-1` after
+about 4 s instead of failing. Calling `fetchOffsets` right after that crashed the process
+in 5 of 5 runs; calling `fetchOffsets` alone in the same window didn't crash in 2 runs, and
+with Kafka stopped it failed cleanly with `Local: Timed out`. `verify` now treats a `-1`
+end offset as "broker not ready" and doesn't call `fetchOffsets` after it; 3 of 3 runs then
+converged on their second attempt, 6.3 to 6.7 s after the start. The cause inside the
+client's native code wasn't found.
 
 **The slot's lag trails delivery by up to a minute.** In a fresh stack, after 20 changes
 had all reached the consumer, the slot still showed 300,192 bytes of lag. It dropped to
@@ -398,6 +434,13 @@ These are the ones found so far; more will be added as the project grows.
 - **The pre-commit hook checks the working tree**, not the staged snapshot, so unstaged
   edits can make it pass or fail. CI checks the actual commit.
 - **CI doesn't load the Kafka client**, so a missing native binary on Linux wouldn't fail it.
+- **`npm run verify` avoids a client crash it doesn't understand.** It skips the call
+  sequence that crashed (see Findings), but other sequences might crash too. Running the
+  Kafka reading in a child process would turn any crash into a failed check; that hasn't
+  been done.
+- **`npm run verify` compares the current rows only.** A matching checksum says the
+  destination ended up right, not that every intermediate state was right. It only covers
+  `orders`, and it can't converge while changes keep arriving.
 - **Large messages.** Every message carries its full schema. In the saved `create` fixture
   the schema takes 2,912 bytes and the row data 613 bytes (compact JSON).
 - **Snapshot events can't be traced to the transaction that wrote the row.** Their
