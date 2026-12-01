@@ -62,4 +62,14 @@ describe('Debezium fixtures', () => {
     expect(tombstone.key.payload.id).toBe(del.key.payload.id);
     expect(tombstone.offset).toBe(del.offset + 1);
   });
+
+  // Only emitted with skipped.operations=none; Debezium's default drops truncates.
+  it('truncate has no key and no row images: it is about the whole table, not one row', () => {
+    const { key, value } = load('truncate.json');
+    expect(key).toBeNull();
+    expect(value?.payload.op).toBe('t');
+    expect(value?.payload.before).toBeNull();
+    expect(value?.payload.after).toBeNull();
+    expect(Number.isSafeInteger(value?.payload.source.lsn)).toBe(true);
+  });
 });

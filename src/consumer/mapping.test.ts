@@ -72,7 +72,7 @@ describe('mapEvent', () => {
   });
 
   it('throws on an operation it does not handle, such as truncate', () => {
-    const truncate = variant('create.json', (p) => { p.op = 't'; p.after = null; });
+    const truncate = value('truncate.json');
     expect(() => mapEvent(truncate)).toThrow(UnmappableEventError);
     expect(() => mapEvent(truncate)).toThrow('unsupported op "t"');
   });
