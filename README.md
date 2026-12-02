@@ -232,7 +232,7 @@ the tests can't drift from the replica's schema or privileges.
 
 | Path | What it is |
 |---|---|
-| `connect/source-orders.json` | Debezium connector config: `pgoutput` plugin, `public.orders` only, the pre-created publication, slot `debezium_orders`, topic prefix `shop` (topic `shop.public.orders`). |
+| `connect/source-orders.json` | Debezium connector config: `pgoutput` plugin, `public.orders` only, the pre-created publication, slot `debezium_orders`, topic prefix `shop` (topic `shop.public.orders`), truncates emitted (`skipped.operations: none`). |
 | `db/source/init/` | Source database setup: table and `updated_at` trigger, Debezium role and publication, monitor role. |
 | `db/dest/init/` | Destination schema: the `orders` replica with `source_lsn` and `deleted` columns, and the `orders_live` view that hides deleted rows; the consumer's role. |
 | `src/generator/` | Seeded generator of inserts, updates and deletes. The same seed on the same starting data gives the same operations. |
@@ -302,6 +302,13 @@ Short versions for now; fuller explanations will come as the project is finished
   last committed offset. Rejected: skipping the message or retrying it in place. Skipping
   silently diverges the replica. Retrying in place needs backoff and poison-message
   handling, which this project doesn't have yet.
+- **Truncates are emitted, so the consumer stops on them** (`skipped.operations: none`).
+  Debezium's default drops `TRUNCATE` before it reaches Kafka, which silently leaves the
+  destination with rows the source no longer has (see Findings). Emitted, it arrives as an
+  `op: "t"` event that the mapping doesn't handle, so the consumer stops and someone has to
+  repair the destination. Rejected: applying the truncate to the destination automatically,
+  which would let one statement on the source wipe the replica, deleted-row markers
+  included; and keeping the default, which leaves only `npm run verify`'s checksum to notice.
 - **The message handler never throws.** When the Kafka client's handler throws, the client
   queues a seek back to that message, and that seek can run after shutdown has started
   (see Findings). The handler instead records the failure and the process exits.
@@ -382,6 +389,30 @@ stopped, then the slot as `INACTIVE` for 9 s until Debezium reconnected. With Ka
 the status also stayed `RUNNING`. After Kafka started again, the pipeline converged without
 restarting Connect.
 
+**By default, a TRUNCATE vanishes without a trace.** With Debezium's default
+`skipped.operations` (`t`), `TRUNCATE orders` on a 42-row source wrote nothing to Kafka
+(end offset stayed 137) and Connect logged nothing about it. The publication did send it
+(`pubtruncate` is true). `npm run verify` reported connector, slot and consumer lag (0) as
+fine, and only the checksum failed: source 0 rows, destination 42.
+
+**The skipped truncate came back after a config change.** Switching the connector to
+`skipped.operations: none` restarted its task, which resumed streaming from LSN
+`0/19AEEF8`: the last change it had emitted (tx 894), not the truncate after it. Skipped
+events emit no record, so they don't advance Connect's stored offset. The task decoded the
+truncate again and, under the new setting, wrote it to Kafka (offset 137, tx 896), 39 s
+after it happened. That only worked because nothing else had changed since; any emitted
+change after the truncate would have moved the offset past it.
+
+**With truncates emitted, the consumer stops and an operator repairs.** The `op: "t"`
+event has a null key and no row images. The consumer failed on it with `UnmappableEventError:
+unsupported op "t"`, committed nothing and exited with code 1; a second run stopped at the
+same offset. A fresh truncate behaved the same: 5 changes applied (offsets 138–142), the
+truncate written to Kafka within 2 s as offset 143, and the consumer stopped there.
+`npm run verify` showed lag 1. The repair was two manual steps: `TRUNCATE orders` on the
+destination as its owner (the consumer's role can't), then moving the group past the event
+with `kafka-consumer-groups.sh --reset-offsets --to-offset 144`. After that, `verify`
+reported `CONVERGED`.
+
 **After a Connect restart, the connector is missing for a moment.** `npm run verify` polled
 every 2 s during `docker compose start connect`. Until 22 s every request failed (`fetch
 failed`; that run didn't yet print the cause); at 24.6 s it answered `404` for `source-orders`, because the worker hadn't yet
@@ -452,6 +483,11 @@ These are the ones found so far; more will be added as the project grows.
 - **A recreated slot isn't detected.** Debezium's default offset-mismatch strategy
   (`no_validation`) resumes from the stored position without checking it against the slot,
   so changes in between could be skipped silently.
+- **A source TRUNCATE needs a manual repair.** The consumer stops on it by design. Someone
+  has to truncate the destination's `orders` (as its owner) and reset the group past that
+  offset with `kafka-consumer-groups.sh --reset-offsets --to-offset <next>` while the
+  consumer is stopped. There's no tooling for it, and a missed step leaves the replica
+  diverged or the consumer stuck. `npm run verify` shows which.
 - **Deleted rows are never purged** from the destination; they stay as markers
   (`deleted = true`). A real system would purge markers older than any possible replay.
 - **The LSN guard assumes source LSNs only grow.** If the source database were rebuilt from
