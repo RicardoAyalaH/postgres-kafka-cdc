@@ -182,7 +182,8 @@ applied and committed by the consumer.
 `docker compose down -v` also deletes all volumes, Kafka's included, so the next `up`
 starts completely fresh. Avoid resetting *only* the source database volume: Kafka Connect
 would keep the connector's saved position, which refers to a replication slot that no
-longer exists (see Known limitations).
+longer exists. Expect the connector's task to fail on start, as it did when the slot was
+dropped (see Findings for that run and its recovery).
 
 ## What's in it
 
@@ -408,6 +409,25 @@ applied, none stale, and `npm run verify` converged. Debezium's `source.sequence
 commit LSN of the previous transaction in the stream each time. That reading of the field
 comes from these events, not from Debezium's code.
 
+**A lost replication slot stops Debezium; it doesn't skip silently.** With Connect stopped
+and its stored offset at LSN `0/19BE3B8` (tx 907), the source got an update (tx 908), the
+slot was dropped, and an insert and a delete followed (txs 909, 910). On start, the task
+logged `Last recorded offset is no longer available on the server` and failed with
+`Reconfigure the connector to use a snapshot mode when needed`. The same happened after
+creating the slot again by hand (restart LSN `0/19BEC68`, newer than the stored offset),
+even though the same startup logged `Using offset mismatch strategy 'no_validation': …
+Slot recreation is not detected`. In both cases Connect reported the connector `RUNNING`
+and only the task `FAILED`.
+
+**A new snapshot repaired updates and inserts, not the delete.** Recovery: stop the
+connector, drop the hand-made slot, `DELETE /connectors/source-orders/offsets`, resume.
+Debezium found no offsets, created the slot itself and snapshotted the 3 remaining rows as
+`op: "r"` events, all at LSN 26995928. The consumer applied them, but `npm run verify` still
+failed: source 3 rows, destination 4. Row 59, deleted during the gap, kept its old LSN
+(26993024) because a snapshot only sends rows that exist. Any live destination row older
+than the snapshot LSN must therefore have been deleted in the source; soft-deleting those
+(1 row) made `verify` report `CONVERGED`, and a later update streamed through normally.
+
 **By default, a TRUNCATE vanishes without a trace.** With Debezium's default
 `skipped.operations` (`t`), `TRUNCATE orders` on a 42-row source wrote nothing to Kafka
 (end offset stayed 137) and Connect logged nothing about it. The publication did send it
@@ -499,9 +519,16 @@ These are the ones found so far; more will be added as the project grows.
   Debezium Postgres connector can't spread one slot's work across tasks.
 - **A stopped or broken connector makes Postgres keep WAL.** `max_slot_wal_keep_size` is left
   at its default (unlimited), so a dead slot could eventually fill the disk.
-- **A recreated slot isn't detected.** Debezium's default offset-mismatch strategy
-  (`no_validation`) resumes from the stored position without checking it against the slot,
-  so changes in between could be skipped silently.
+- **Losing the replication slot needs an operator.** Debezium stops instead of skipping
+  (see Findings), and recovery is manual: stop the connector, delete its offsets through
+  Connect's REST API, resume it to take a new snapshot, then soft-delete destination rows the
+  snapshot didn't cover. `snapshot.mode=when_needed` would re-snapshot automatically; it's
+  not used because a snapshot can't carry deletes, so the automatic repair would be
+  incomplete without anyone being told.
+- **What `no_validation` leaves unchecked isn't known.** Debezium logs that this default
+  offset-mismatch strategy doesn't detect slot recreation, yet a recreated slot was detected
+  here. The strategy isn't listed by Connect's config validation endpoint, and Debezium's
+  code hasn't been read, so other mismatch cases may still go unnoticed.
 - **A source TRUNCATE needs a manual repair.** The consumer stops on it by design. Someone
   has to truncate the destination's `orders` (as its owner) and reset the group past that
   offset with `kafka-consumer-groups.sh --reset-offsets --to-offset <next>` while the
