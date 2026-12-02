@@ -504,6 +504,15 @@ These are the ones found so far; more will be added as the project grows.
 - **The pre-commit hook checks the working tree**, not the staged snapshot, so unstaged
   edits can make it pass or fail. CI checks the actual commit.
 - **CI doesn't load the Kafka client**, so a missing native binary on Linux wouldn't fail it.
+- **`npm install` reports a high-severity advisory in `tar`.** The Kafka client
+  (`@confluentinc/kafka-javascript` 1.11.0) and its `@mapbox/node-pre-gyp` depend on `tar`
+  `^7`, and every 7.x release is affected (17 advisories, most about crafted archives
+  escaping the extraction directory). The first clean version is `tar` 8.0.2. `npm audit fix`
+  only moves to the newest 7.x, which fixes none of them, so the lockfile keeps 7.5.23.
+  Forcing `tar` 8 with an npm `overrides` entry was rejected: it would break the client's
+  declared range, for a library that, judging by where it sits in the dependency tree,
+  only unpacks the client's own binary at install time. To revisit when the client allows
+  `tar` 8.
 - **`npm run verify` avoids a client crash it doesn't understand.** It skips the call
   sequence that crashed (see Findings), but other sequences might crash too. Running the
   Kafka reading in a child process would turn any crash into a failed check; that hasn't
