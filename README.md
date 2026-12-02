@@ -241,6 +241,7 @@ the tests can't drift from the replica's schema or privileges.
 | `src/consumer/processor.ts` | Per-message logic: map, write, then commit. Takes the database query and the offset commit as functions, so its ordering rules are unit-tested with fakes (`processor.test.ts`). |
 | `src/consumer/mapping.ts` | Turns one Debezium event into one SQL statement: an LSN-guarded upsert for snapshot reads, inserts and updates, an LSN-guarded soft delete for deletes, nothing for tombstones. Throws on anything else, so the replica never silently diverges. |
 | `src/trace-cli/` | `npm run trace`: joins the trace entries of all processes into one timeline per change (`timeline.ts`, unit-tested). |
+| `src/scenarios/interleave.ts` | Forces overlapping transactions on the source with two connections (see Findings). |
 | `src/verify/` | `npm run verify`: fetches the readings (`index.ts`) and applies the pass/fail rules (`checks.ts`, unit-tested). |
 | `src/shared/trace.ts` | Shared trace format: one JSON line per pipeline hop, in `logs/trace.jsonl` (git-ignored). Changes are linked across hops by Postgres transaction id and WAL position (LSN). |
 | `fixtures/debezium/` | Real Debezium messages (snapshot read, create, update, delete, tombstone) used as test inputs. `src/consumer/fixtures.test.ts` checks the format assumptions the consumer relies on. |
@@ -254,6 +255,7 @@ the tests can't drift from the replica's schema or privileges.
 | `npm run consumer` | Reads `shop.public.orders` (group `CONSUMER_GROUP_ID`) and applies each change to `dest-db`, committing the offset after each write. Stops on any error without committing; restart it to resume. Writes `consumer.received`, `dest.applied` (applied or stale) and `consumer.committed` to the trace. Fault injection: `--crash-after-write` exits after the first write, before its commit (crash test); `--slow-write-ms N` pauses N ms (1–9999) after each write, before its commit, so a Ctrl+C lands while a message is in flight (shutdown test). |
 | `npm run trace -- --tx T --last N` | Prints per-change timelines from `logs/trace.jsonl`: source commit, Debezium, Kafka record, then each consumer attempt (received, applied or stale, committed). Redeliveries show as further attempts. Changes are told apart by transaction id, LSN and WAL commit time, so ids that repeat after `docker compose down -v` don't merge. Times come from three clocks (source-db, Kafka Connect, host), so differences include any offset between them. |
 | `npm run verify -- --timeout-ms 30000 --interval-ms 2000 --json` | Read-only. Polls until the pipeline has converged: connector and task `RUNNING` (Connect REST), slot active, consumer lag 0 on every partition (Kafka admin API), and source `orders` equal to destination `orders_live` (row count and md5). Exit code 0 converged, 1 not converged, 2 bad arguments. Each check reports expected and actual values; a reading that fails (service down) fails its check without stopping the others. A run can last up to about the timeout plus 5 s, because an attempt already started finishes. With `--json`, stdout carries only the result; use `npm run --silent` so npm's banner doesn't precede it. |
+| `npm run scenario:interleave` | Inserts three rows, then runs two overlapping-transaction cases on the source: one transaction that starts first and commits last, and one that waits for another's row lock. Prints each transaction id; check the result with `npm run verify`. |
 | `npm test` | Runs the unit tests (Vitest). No Docker needed. |
 | `npm run test:db` | Runs the mapped SQL against the test database on `dest-db` (`DEST_TEST_POSTGRES_DB`), connected as `cdc_consumer` (needs `docker compose up -d dest-db`). Each test runs in a transaction that is rolled back, so the database stays empty; the run refuses to start if it isn't, or if it's pointed at the replica. |
 | `npm run typecheck` | Type-checks with `tsc`. Node runs the `.ts` files directly by stripping types, so there is no build step. |
@@ -289,7 +291,9 @@ Short versions for now; fuller explanations will come as the project is finished
   Deletes are soft (`deleted = true`) so the row keeps its LSN and a replayed older event
   can't bring it back. Rejected: plain upsert/delete by primary key, which is what generic
   sink connectors do. It also ends correct after a full in-order replay, but rows briefly
-  go backwards (and deleted rows reappear) while the replay runs.
+  go backwards (and deleted rows reappear) while the replay runs. The guard compares LSNs
+  per row, never across rows: change LSNs in the topic aren't monotonic when transactions
+  overlap (see Findings), so a single "highest LSN seen" watermark would drop changes.
 - **Own consumer instead of a ready-made sink connector**, because idempotent writes, offset
   commits and tombstone handling are what this project is meant to teach.
 - **Commit the offset after every write, never before.** A crash between the two
@@ -388,6 +392,21 @@ monitor kept running, reported `the database system is shutting down` while Post
 stopped, then the slot as `INACTIVE` for 9 s until Debezium reconnected. With Kafka stopped,
 the status also stayed `RUNNING`. After Kafka started again, the pipeline converged without
 restarting Connect.
+
+**Overlapping transactions reach Kafka in commit order, so LSNs in the topic go
+backwards.** `npm run scenario:interleave` started T1 (tx 904) with an update of row A,
+then ran and committed T2 (tx 905) on row B, then had T1 update row C and commit. The topic
+holds T2's change first (offset 147, LSN 26992736), then T1's change to A (offset 148, LSN
+26992472, lower). The consumer applied both, because each is compared only with its own
+row's last LSN. Replaying the same eight events through a single "highest LSN seen"
+watermark would have skipped offset 148. In the same-row case, T4 (tx 907) blocked on T3's
+row lock (`pg_stat_activity` showed `wait_event_type = Lock`) until T3 committed; its
+change got the higher LSN, and its after-image carried both T3's status and its own amount,
+because in READ COMMITTED the blocked `UPDATE` re-reads the committed row. Every event was
+applied, none stale, and `npm run verify` converged. Debezium's `source.sequence` field
+(`[lastCommitLsn, lsn]`) did increase across all eight events: its first element was the
+commit LSN of the previous transaction in the stream each time. That reading of the field
+comes from these events, not from Debezium's code.
 
 **By default, a TRUNCATE vanishes without a trace.** With Debezium's default
 `skipped.operations` (`t`), `TRUNCATE orders` on a 42-row source wrote nothing to Kafka
@@ -495,8 +514,9 @@ These are the ones found so far; more will be added as the project grows.
   source needs a rebuilt destination (`docker compose down -v` resets both).
 - **The topic has one partition.** That keeps all changes in
   commit order, but a second consumer in the same group would sit idle.
-- **The generator runs one transaction at a time**, so concurrent-transaction ordering
-  hasn't been exercised.
+- **Concurrency is tested with one forced scenario, not under load.** The generator runs
+  one transaction at a time; `npm run scenario:interleave` covers two specific overlaps
+  (different rows, same row) with two connections. Many concurrent writers haven't been run.
 
 ## License
 
