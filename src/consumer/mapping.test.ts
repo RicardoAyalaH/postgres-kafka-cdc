@@ -123,6 +123,17 @@ describe('mapEvent and the orders contract', () => {
     expect(mapped.statement.text).not.toContain(column);
   });
 
+  it.each([
+    ['update-amount.json', []],
+    ['delete.json', []],
+    ['update-added-column.json', ['notes']],
+    ['update-added-default-column.json', ['notes', 'priority']],
+  ])('%s reports the source columns it ignored: %j', (file, expected) => {
+    const mapped = mapEvent(value(file));
+    if (mapped.kind !== 'apply') throw new Error('expected apply');
+    expect(mapped.ignoredColumns).toEqual(expected);
+  });
+
   it('stops when a contract column is missing, as after renaming amount to total', () => {
     const renamed = value('update-renamed-column.json');
     expect(renamed!.payload.after).toHaveProperty('total', '40.00');

@@ -5,6 +5,8 @@
 // The rules:
 // - The offset is committed only after the write succeeded (at-least-once delivery).
 // - A stale write (0 rows: the LSN guard refused it) and a tombstone are still committed.
+// - Source columns outside the contract are not copied; each new set of them is logged
+//   once, so a schema change on the source is visible without stopping the replica.
 // - eachMessage never throws (see the comment on it). A failure calls onFailure once, and
 //   from then on no message is written or committed, so the next run resumes from the last
 //   committed offset.
@@ -60,6 +62,9 @@ export function createProcessor(deps: ProcessorDeps): Processor {
   let stopping = false;
   let inFlight: Promise<void> | null = null;
   let inFlightOffset: string | null = null;
+  // The last set of ignored columns logged, so the log gets one line per schema change
+  // rather than one per event.
+  let reportedIgnored = '';
 
   async function handle(partition: number, message: Message): Promise<void> {
     const value: unknown = message.value === null ? null : JSON.parse(message.value.toString('utf8'));
@@ -80,6 +85,14 @@ export function createProcessor(deps: ProcessorDeps): Processor {
         ...debeziumTimes(value),
       },
     });
+
+    if (mapped.kind === 'apply' && mapped.ignoredColumns.length > 0) {
+      const columns = mapped.ignoredColumns.join(', ');
+      if (columns !== reportedIgnored) {
+        reportedIgnored = columns;
+        log(`p${partition} offset ${message.offset}: source columns outside the contract, not copied: ${columns}`);
+      }
+    }
 
     let outcome: string;
     if (mapped.kind === 'skip') {

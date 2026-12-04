@@ -21,6 +21,11 @@ export type MappedEvent =
       /** Source WAL position of this change; the idempotency guard compares it. */
       lsn: number;
       statement: Statement;
+      /**
+       * Fields of the after image that are outside the contract, so not copied: columns
+       * added to the source table after the contract was declared. Empty for deletes.
+       */
+      ignoredColumns: string[];
     };
 
 export class UnmappableEventError extends Error {
@@ -82,13 +87,14 @@ export function mapEvent(value: unknown): MappedEvent {
         c.json === 'integer' ? safeInteger(after, c.name, 'after') : field(after, c.name, 'string', 'after'),
       );
       values.push(lsn);
-      return { kind: 'apply', op, id, txId, lsn, statement: { text: UPSERT, values } };
+      const ignoredColumns = Object.keys(after).filter((name) => !ORDER_COLUMN_NAMES.includes(name));
+      return { kind: 'apply', op, id, txId, lsn, statement: { text: UPSERT, values }, ignoredColumns };
     }
     case 'd': {
       // The primary key is always in `before`, whatever the table's replica identity.
       const before = field(payload, 'before', 'object', 'payload');
       const id = safeInteger(before, 'id', 'before');
-      return { kind: 'apply', op, id, txId, lsn, statement: { text: SOFT_DELETE, values: [id, lsn] } };
+      return { kind: 'apply', op, id, txId, lsn, statement: { text: SOFT_DELETE, values: [id, lsn] }, ignoredColumns: [] };
     }
     default:
       throw new UnmappableEventError(`unsupported op ${JSON.stringify(op)}`);

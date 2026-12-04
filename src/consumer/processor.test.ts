@@ -190,6 +190,26 @@ describe('processor', () => {
     expect(deps.commitOffsets).toHaveBeenCalledExactlyOnceWith([{ topic: TOPIC, partition: 0, offset: '8' }]);
   });
 
+  it('logs each new set of source columns outside the contract once, not every event', async () => {
+    const lines: string[] = [];
+    const { processor } = setup({ log: (line) => lines.push(line) });
+
+    for (const [fixture, offset] of [
+      ['update-amount.json', '6'], // nothing outside the contract
+      ['update-added-column.json', '156'], // notes
+      ['update-added-column.json', '157'], // notes again: no new line
+      ['update-added-default-column.json', '158'], // notes and priority: a new set
+    ] as const) {
+      await processor.eachMessage({ partition: 0, message: message(fixture, offset) });
+    }
+
+    expect(lines.filter((l) => l.includes('outside the contract'))).toEqual([
+      'p0 offset 156: source columns outside the contract, not copied: notes',
+      'p0 offset 158: source columns outside the contract, not copied: notes, priority',
+    ]);
+    expect(processor.counts.applied).toBe(4); // ignored columns don't stop or skip the write
+  });
+
   it('exposes the in-flight offset while processing and clears it after', async () => {
     let finishWrite!: () => void;
     const { processor } = setup({
