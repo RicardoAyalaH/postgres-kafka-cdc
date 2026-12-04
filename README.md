@@ -38,7 +38,7 @@ Solid lines are built and verified; dashed lines are planned.
 | Consumer writing to the destination idempotently | Built. Verified with a crash between write and commit, a full replay, Ctrl+C under load and mid-write, and dest-db down. See [Findings](#findings). |
 | Per-change trace timelines (`npm run trace`) | Built |
 | Convergence check (`npm run verify`) | Built. Checks connector status, slot, consumer lag and a source/destination checksum. Run against a lagging consumer and with Connect and Kafka stopped. |
-| CI (typecheck, unit tests, DB tests) | Built. Doesn't start Kafka or Debezium yet. |
+| CI (typecheck, unit tests, DB tests, Kafka client load) | Built. Doesn't start Kafka or Debezium yet. |
 | Latency measurement (p50/p95) | Planned. No percentiles yet; see the single-run polling finding below. |
 | React dashboard | Planned |
 
@@ -259,14 +259,17 @@ the tests can't drift from the replica's schema or privileges.
 | `npm run scenario:interleave` | Inserts three rows, then runs two overlapping-transaction cases on the source: one transaction that starts first and commits last, and one that waits for another's row lock. Prints each transaction id; check the result with `npm run verify`. |
 | `npm test` | Runs the unit tests (Vitest). No Docker needed. |
 | `npm run test:db` | Runs the mapped SQL against the test database on `dest-db` (`DEST_TEST_POSTGRES_DB`), connected as `cdc_consumer` (needs `docker compose up -d dest-db`). Each test runs in a transaction that is rolled back, so the database stays empty; the run refuses to start if it isn't, or if it's pointed at the replica. |
+| `npm run check:kafka-client` | Loads the Kafka client's native binding and prints its librdkafka version. Fails if the prebuilt binary is missing or can't be loaded. |
 | `npm run typecheck` | Type-checks with `tsc`. Node runs the `.ts` files directly by stripping types, so there is no build step. |
 
 Optional pre-commit hook: `git config core.hooksPath .githooks` makes git run `typecheck` and
 `npm test` before each commit (`.githooks/pre-commit`). It's per clone and can be skipped with
 `--no-verify`, so it complements CI rather than replacing it.
 
-CI (`.github/workflows/ci.yml`, GitHub Actions) runs the same checks plus `npm run test:db`
-on every pull request and push to `master`. It starts `dest-db` with `docker compose`, so it
+CI (`.github/workflows/ci.yml`, GitHub Actions) runs the same checks plus `npm run test:db` and
+`npm run check:kafka-client` on every pull request and push to `master`. The tests never
+import the Kafka client, so without the load check a missing Linux build of its native
+binary would still pass. It starts `dest-db` with `docker compose`, so it
 uses the same init scripts as a local run. It doesn't start Kafka, Debezium or the consumer yet.
 
 ## Design notes
@@ -503,7 +506,8 @@ These are the ones found so far; more will be added as the project grows.
   monitor's readings; Debezium's code hasn't been checked.
 - **The pre-commit hook checks the working tree**, not the staged snapshot, so unstaged
   edits can make it pass or fail. CI checks the actual commit.
-- **CI doesn't load the Kafka client**, so a missing native binary on Linux wouldn't fail it.
+- **CI loads the Kafka client but never connects it to a broker**, so a binary that loads
+  but misbehaves on Linux wouldn't fail CI.
 - **`npm install` reports a high-severity advisory in `tar`.** The Kafka client
   (`@confluentinc/kafka-javascript` 1.11.0) and its `@mapbox/node-pre-gyp` depend on `tar`
   `^7`, and every 7.x release is affected (17 advisories, most about crafted archives
