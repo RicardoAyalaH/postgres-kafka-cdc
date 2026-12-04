@@ -1,5 +1,6 @@
 # Type check, unit tests, and the database tests against dest-db's empty test database.
-# The pipeline itself (Kafka, Debezium, consumer) is not started here yet.
+# The pipeline itself (Kafka, Debezium, consumer) is not started here yet; only the Kafka
+# client's native binding is loaded.
 name: CI
 
 on:
@@ -43,6 +44,11 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      # The tests never import the Kafka client, so load its native binding (a prebuilt
+      # librdkafka binary fetched by its install script) to catch a missing Linux build.
+      - name: Load the Kafka client
+        run: npm run check:kafka-client
 
       - name: Type check
         run: npm run typecheck
