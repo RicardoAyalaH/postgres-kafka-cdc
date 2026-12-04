@@ -27,6 +27,7 @@ import {
   type Reading,
   type SlotStatus,
 } from './checks.ts';
+import { ORDER_COLUMN_NAMES } from '../shared/orders-contract.ts';
 
 const { Kafka, logLevel } = kafka.KafkaJS;
 
@@ -166,11 +167,13 @@ async function readOffsets(): Promise<OffsetsReading> {
   };
 }
 
-// Same columns on both sides (orders_live is the view without delete markers). The
-// source's deleted rows are really gone, so they match the destination's hidden markers.
+// The contract's columns on both sides (orders_live is the view without delete markers), so
+// "converged" means the replica matches on the columns it promises to copy; source columns
+// outside the contract aren't compared. The source's deleted rows are really gone, so they
+// match the destination's hidden markers.
 const checksumSql = (table: string) => `
   SELECT count(*) || ' rows, md5 ' || coalesce(md5(string_agg(t::text, '|' ORDER BY id)), 'of nothing')
-  FROM (SELECT id, customer_name, status, amount, created_at, updated_at FROM ${table}) t`;
+  FROM (SELECT ${ORDER_COLUMN_NAMES.join(', ')} FROM ${table}) t`;
 
 async function readChecksum(pool: pg.Pool, table: string): Promise<string> {
   const { rows } = await pool.query<{ '?column?': string }>(checksumSql(table));

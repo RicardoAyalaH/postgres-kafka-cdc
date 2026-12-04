@@ -5,6 +5,8 @@
 // Idempotency: every statement is guarded by the row's source_lsn, so applying the same
 // event twice, or an older event after a newer one, changes nothing (see db/dest/init).
 
+import { ORDER_COLUMN_NAMES, ORDER_COLUMNS } from '../shared/orders-contract.ts';
+
 /** A parameterized statement in the shape `pg` accepts: `client.query({ text, values })`. */
 export type Statement = { text: string; values: unknown[] };
 
@@ -27,18 +29,20 @@ export class UnmappableEventError extends Error {
 
 // r/c/u: insert or overwrite the row from the `after` image, but only if this change is
 // newer than the one already applied. When the WHERE is false, Postgres leaves the row
-// as it is and reports 0 rows affected.
+// as it is and reports 0 rows affected. The columns are the contract's (see
+// src/shared/orders-contract.ts); the generated text is:
+//   INSERT INTO orders (id, customer_name, ..., source_lsn, deleted)
+//   VALUES ($1, $2, ..., $7, false)
+//   ON CONFLICT (id) DO UPDATE SET customer_name = EXCLUDED.customer_name, ...,
+//     source_lsn = EXCLUDED.source_lsn, deleted = false
+//   WHERE orders.source_lsn < EXCLUDED.source_lsn
+const LSN_PARAM = ORDER_COLUMN_NAMES.length + 1;
 const UPSERT = `
-INSERT INTO orders (id, customer_name, status, amount, created_at, updated_at, source_lsn, deleted)
-VALUES ($1, $2, $3, $4, $5, $6, $7, false)
+INSERT INTO orders (${ORDER_COLUMN_NAMES.join(', ')}, source_lsn, deleted)
+VALUES (${ORDER_COLUMN_NAMES.map((_, i) => `$${i + 1}`).join(', ')}, $${LSN_PARAM}, false)
 ON CONFLICT (id) DO UPDATE SET
-  customer_name = EXCLUDED.customer_name,
-  status        = EXCLUDED.status,
-  amount        = EXCLUDED.amount,
-  created_at    = EXCLUDED.created_at,
-  updated_at    = EXCLUDED.updated_at,
-  source_lsn    = EXCLUDED.source_lsn,
-  deleted       = false
+${[...ORDER_COLUMN_NAMES.filter((c) => c !== 'id'), 'source_lsn'].map((c) => `  ${c} = EXCLUDED.${c},`).join('\n')}
+  deleted = false
 WHERE orders.source_lsn < EXCLUDED.source_lsn`.trim();
 
 // d: soft delete using only the key and the LSN, not the `before` image (which holds only
@@ -70,23 +74,15 @@ export function mapEvent(value: unknown): MappedEvent {
     case 'u': {
       const after = field(payload, 'after', 'object', 'payload');
       const id = safeInteger(after, 'id', 'after');
-      return {
-        kind: 'apply', op, id, txId, lsn,
-        statement: {
-          text: UPSERT,
-          values: [
-            id,
-            field(after, 'customer_name', 'string', 'after'),
-            field(after, 'status', 'string', 'after'),
-            // Decimal string (decimal.handling.mode=string): passed as text so it stays exact.
-            field(after, 'amount', 'string', 'after'),
-            // ISO-8601 with microseconds: passed as text, not through a JS Date (milliseconds).
-            field(after, 'created_at', 'string', 'after'),
-            field(after, 'updated_at', 'string', 'after'),
-            lsn,
-          ],
-        },
-      };
+      // Only the contract's columns; fields the source added later are ignored. Strings are
+      // passed to Postgres as text, unconverted: amount is a decimal string
+      // (decimal.handling.mode=string) and stays exact; timestamps are ISO-8601 with
+      // microseconds, which a JS Date would cut to milliseconds.
+      const values: unknown[] = ORDER_COLUMNS.map((c) =>
+        c.json === 'integer' ? safeInteger(after, c.name, 'after') : field(after, c.name, 'string', 'after'),
+      );
+      values.push(lsn);
+      return { kind: 'apply', op, id, txId, lsn, statement: { text: UPSERT, values } };
     }
     case 'd': {
       // The primary key is always in `before`, whatever the table's replica identity.

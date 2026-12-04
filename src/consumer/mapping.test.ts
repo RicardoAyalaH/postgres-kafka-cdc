@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { ORDER_COLUMN_NAMES } from '../shared/orders-contract.ts';
 import { mapEvent, UnmappableEventError } from './mapping.ts';
 
 type Payload = {
@@ -95,5 +96,37 @@ describe('mapEvent', () => {
 
   it('throws on something that is not a Debezium envelope', () => {
     expect(() => mapEvent({ hello: 'world' })).toThrow('message value.payload: expected object');
+  });
+});
+
+// The destination is a declared projection of the source table (src/shared/orders-contract.ts).
+// These use real events captured after schema changes on the source.
+describe('mapEvent and the orders contract', () => {
+  it('names only columns that a captured event really has', () => {
+    // update-amount.json was captured before any schema change, so its after-schema lists
+    // the source table's original columns; a typo in the contract would fail here.
+    const v = value('update-amount.json') as { schema: { fields: { field: string; fields: { field: string }[] }[] } };
+    const afterFields = v.schema.fields.find((f) => f.field === 'after')!.fields.map((f) => f.field);
+    expect(afterFields).toEqual(expect.arrayContaining([...ORDER_COLUMN_NAMES]));
+  });
+
+  it.each([
+    ['update-added-column.json', 'notes', 'first note'],
+    ['update-added-default-column.json', 'priority', 0],
+  ])('%s: ignores the source column %s, which is outside the contract', (file, column, sourceValue) => {
+    const { payload } = value(file)!;
+    expect(payload.after![column]).toBe(sourceValue); // the event does carry it...
+    const mapped = mapEvent(value(file));
+    if (mapped.kind !== 'apply') throw new Error('expected apply');
+    // ...but the statement holds exactly the contract's values, in order, then the LSN.
+    expect(mapped.statement.values).toEqual([...ORDER_COLUMN_NAMES.map((c) => payload.after![c]), payload.source.lsn]);
+    expect(mapped.statement.text).not.toContain(column);
+  });
+
+  it('stops when a contract column is missing, as after renaming amount to total', () => {
+    const renamed = value('update-renamed-column.json');
+    expect(renamed!.payload.after).toHaveProperty('total', '40.00');
+    expect(() => mapEvent(renamed)).toThrow(UnmappableEventError);
+    expect(() => mapEvent(renamed)).toThrow('after.amount: expected string, got undefined');
   });
 });
