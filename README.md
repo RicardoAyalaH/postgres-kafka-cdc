@@ -38,6 +38,7 @@ Solid lines are built and verified; dashed lines are planned.
 | Consumer writing to the destination idempotently | Built. Verified with a crash between write and commit, a full replay, Ctrl+C under load and mid-write, and dest-db down. See [Findings](#findings). |
 | Per-change trace timelines (`npm run trace`) | Built |
 | Convergence check (`npm run verify`) | Built. Checks connector status, slot, consumer lag and a source/destination checksum. Run against a lagging consumer and with Connect and Kafka stopped. |
+| Source schema changes (added, defaulted and renamed columns) | Tested by hand. The replica is a declared projection of six columns; see [Findings](#findings). Type changes not tested. |
 | CI (typecheck, unit tests, DB tests, Kafka client load) | Built. Doesn't start Kafka or Debezium yet. |
 | Latency measurement (p50/p95) | Planned. No percentiles yet; see the single-run polling finding below. |
 | React dashboard | Planned |
@@ -240,12 +241,13 @@ the tests can't drift from the replica's schema or privileges.
 | `src/slot-monitor/` | Polls `pg_replication_slots` and records lag and retained WAL in bytes. |
 | `src/consumer/index.ts` | The consumer's wiring: config, the `pg` pool, the Kafka client, signal handling and shutdown, fault-injection flags. |
 | `src/consumer/processor.ts` | Per-message logic: map, write, then commit. Takes the database query and the offset commit as functions, so its ordering rules are unit-tested with fakes (`processor.test.ts`). |
-| `src/consumer/mapping.ts` | Turns one Debezium event into one SQL statement: an LSN-guarded upsert for snapshot reads, inserts and updates, an LSN-guarded soft delete for deletes, nothing for tombstones. Throws on anything else, so the replica never silently diverges. |
+| `src/consumer/mapping.ts` | Turns one Debezium event into one SQL statement: an LSN-guarded upsert for snapshot reads, inserts and updates, an LSN-guarded soft delete for deletes, nothing for tombstones. Copies only the contract's columns and reports the source columns it ignored. Throws on anything else, including a missing contract column, so the replica never silently diverges. |
+| `src/shared/orders-contract.ts` | The replica's contract: the six source columns the destination copies. The consumer's upsert and `npm run verify`'s checksum are both built from it. |
 | `src/trace-cli/` | `npm run trace`: joins the trace entries of all processes into one timeline per change (`timeline.ts`, unit-tested). |
 | `src/scenarios/interleave.ts` | Forces overlapping transactions on the source with two connections (see Findings). |
 | `src/verify/` | `npm run verify`: fetches the readings (`index.ts`) and applies the pass/fail rules (`checks.ts`, unit-tested). |
 | `src/shared/trace.ts` | Shared trace format: one JSON line per pipeline hop, in `logs/trace.jsonl` (git-ignored). Changes are linked across hops by Postgres transaction id and WAL position (LSN). |
-| `fixtures/debezium/` | Real Debezium messages (snapshot read, create, update, delete, tombstone) used as test inputs. `src/consumer/fixtures.test.ts` checks the format assumptions the consumer relies on. |
+| `fixtures/debezium/` | Real Debezium messages (snapshot read, create, update, delete, tombstone, truncate, and updates after three source schema changes) used as test inputs. `src/consumer/fixtures.test.ts` checks the format assumptions the consumer relies on. |
 
 ### npm scripts
 
@@ -317,6 +319,15 @@ Short versions for now; fuller explanations will come as the project is finished
   repair the destination. Rejected: applying the truncate to the destination automatically,
   which would let one statement on the source wipe the replica, deleted-row markers
   included; and keeping the default, which leaves only `npm run verify`'s checksum to notice.
+- **The destination is a declared projection of `orders`, not a copy.** The six columns in
+  `src/shared/orders-contract.ts` are the contract; the consumer's upsert and
+  `npm run verify`'s checksum are both built from that list. A column added to the source
+  later is ignored, and the consumer logs each new set of ignored columns once
+  (`source columns outside the contract, not copied: notes, priority`). A contract column
+  missing from an event stops the consumer. Rejected: stopping on any unknown column, which
+  turns every additive migration on the source into an outage of the replica; and adding
+  the column to the destination automatically, which needs `ALTER TABLE` rights for the
+  consumer and still leaves existing rows without the value (see Findings).
 - **The message handler never throws.** When the Kafka client's handler throws, the client
   queues a seek back to that message, and that seek can run after shutdown has started
   (see Findings). The handler instead records the failure and the process exits.
@@ -455,6 +466,40 @@ destination as its owner (the consumer's role can't), then moving the group past
 with `kafka-consumer-groups.sh --reset-offsets --to-offset 144`. After that, `verify`
 reported `CONVERGED`.
 
+**A source schema change reaches Kafka with the next row change, not with the `ALTER`.**
+`ALTER TABLE orders ADD COLUMN notes text` wrote nothing to Kafka (end offset stayed 156)
+and the connector and task stayed `RUNNING`. The next update (tx 914, offset 156) carried
+`notes` in both row images and in the embedded schema (`string`, `optional: true`), with
+`before.notes` as `null`. `ADD COLUMN priority int NOT NULL DEFAULT 0` also wrote nothing,
+although all 3 rows now read `priority = 0`: Postgres 17 stored the default once
+(`pg_attribute.atthasmissing = t`, `attmissingval = {0}`) instead of rewriting the rows. Only
+the next row to change carried it (tx 916, offset 157: `int32`, `optional: false`,
+`default: 0`), and its `before.priority` was `0` although that row was written before the
+column existed. Whether Postgres or Debezium filled in that `0` wasn't determined. The
+embedded schema also carries column defaults: `"default": "pending"` for `status`, and for
+the `now()` timestamps a placeholder, `"1970-01-01T00:00:00.000000Z"`. A destination that
+copied a new column would still need a backfill for rows that don't change.
+
+**Before the contract was declared, an added column was lost without a signal.** The
+consumer applied the `notes` event (`→ applied; committed 157`), the destination had no
+such column, and `npm run verify` reported `CONVERGED` (both 3 rows, md5 `8b10ed2d…`)
+because its checksum only compared the six columns it knew. The consumer logged nothing
+about it, and Connect's log (INFO level) had only its routine `1 records sent` line for that
+change. Now both use the declared contract, and the consumer logs the ignored columns: in a
+later run, the first event with them (offset 160) logged `source columns outside the
+contract, not copied: notes, priority` and the next (offset 161) logged nothing new.
+
+**A renamed column became a poison message.** `RENAME COLUMN amount TO total` wrote nothing
+to Kafka. The next update (tx 918, offset 158) carried `total` in both images. The consumer
+stopped with `UnmappableEventError: after.amount: expected string, got undefined`, committed
+nothing and exited with code 1; `npm run verify` showed lag 1 and couldn't read the source
+checksum (`column "amount" does not exist`). Renaming the column back didn't help: the event
+was already in the topic, and the next run stopped at offset 158 again. The repair was to
+move the group past it (`--reset-offsets --to-offset 159`) and then change the row again
+(tx 920, offset 159), so a full, newer row image replaced the skipped one; `verify` then
+reported `CONVERGED`. That repair only works because the skipped event was an update; a
+skipped delete can't be resent this way.
+
 **After a Connect restart, the connector is missing for a moment.** `npm run verify` polled
 every 2 s during `docker compose start connect`. Until 22 s every request failed (`fetch
 failed`; that run didn't yet print the cause); at 24.6 s it answered `404` for `source-orders`, because the worker hadn't yet
@@ -523,7 +568,18 @@ These are the ones found so far; more will be added as the project grows.
   been done.
 - **`npm run verify` compares the current rows only.** A matching checksum says the
   destination ended up right, not that every intermediate state was right. It only covers
-  `orders`, and it can't converge while changes keep arriving.
+  the contract's columns of `orders`, and it can't converge while changes keep arriving.
+- **Copying a new source column takes three manual steps.** Add it to the destination
+  schema, add it to the contract, and backfill: existing rows only carry the column when
+  they next change (see Findings), so a re-snapshot or a touch of every row is needed. Until
+  then the consumer's log line is the only signal that a column isn't copied.
+- **A breaking source change stops the pipeline after the fact.** Renaming a contract column
+  put an event the consumer can't map into the topic, and fixing the source didn't remove it.
+  Dropping one should do the same (the field goes missing the same way), but wasn't tested.
+  Changes have to be made expand-then-contract: add the new column, move the consumer to it,
+  drop the old one last. With JSON and no schema registry, nothing checks compatibility before
+  an event is written; a registry with a compatibility rule is the usual place for that check
+  and hasn't been tried here. Column type changes haven't been tested.
 - **Large messages.** Every message carries its full schema. In the saved `create` fixture
   the schema takes 2,912 bytes and the row data 613 bytes (compact JSON).
 - **Snapshot events can't be traced to the transaction that wrote the row.** Their
