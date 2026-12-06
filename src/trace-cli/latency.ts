@@ -90,7 +90,10 @@ export function latencyReport(changes: readonly Change[]): LatencyReport {
 export interface HopSpan {
   from: string;
   to: string;
-  /** The clocks of the two timestamps; different clocks add their offset to the span. */
+  /**
+   * The clocks of the two timestamps; different clocks add their offset to the span. "VM" is
+   * Docker's VM: source-db and Connect share its clock, as all containers share their kernel's.
+   */
   clocks: string;
   summary: Summary | null;
 }
@@ -98,9 +101,9 @@ export interface HopSpan {
 type Times = Partial<Record<'wal' | 'debezium' | 'kafka' | 'received' | 'applied' | 'committed', number>>;
 
 const HOPS: { from: keyof Times; to: keyof Times; label: [string, string]; clocks: string }[] = [
-  { from: 'wal', to: 'debezium', label: ['WAL commit', 'Debezium'], clocks: 'source-db → Connect' },
-  { from: 'debezium', to: 'kafka', label: ['Debezium', 'Kafka record'], clocks: 'Connect' },
-  { from: 'kafka', to: 'received', label: ['Kafka record', 'consumer received'], clocks: 'Connect → host' },
+  { from: 'wal', to: 'debezium', label: ['WAL commit', 'Debezium'], clocks: 'VM' },
+  { from: 'debezium', to: 'kafka', label: ['Debezium', 'Kafka record'], clocks: 'VM' },
+  { from: 'kafka', to: 'received', label: ['Kafka record', 'consumer received'], clocks: 'VM → host' },
   { from: 'received', to: 'applied', label: ['consumer received', 'written'], clocks: 'host' },
   { from: 'applied', to: 'committed', label: ['written', 'offset committed'], clocks: 'host' },
 ];

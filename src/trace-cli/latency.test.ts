@@ -109,9 +109,9 @@ describe('hopBreakdown', () => {
     const spans = hopBreakdown([traced([attempt(500)])]);
 
     expect(spans.map((h) => [h.from, h.to, h.clocks, h.summary?.p50])).toEqual([
-      ['WAL commit', 'Debezium', 'source-db → Connect', 305],
-      ['Debezium', 'Kafka record', 'Connect', 150],
-      ['Kafka record', 'consumer received', 'Connect → host', 50],
+      ['WAL commit', 'Debezium', 'VM', 305],
+      ['Debezium', 'Kafka record', 'VM', 150],
+      ['Kafka record', 'consumer received', 'VM → host', 50],
       ['consumer received', 'written', 'host', 2],
       ['written', 'offset committed', 'host', 1],
     ]);

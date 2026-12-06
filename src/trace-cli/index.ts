@@ -4,8 +4,8 @@
 //
 // Usage: npm run trace -- [--tx 813] [--last 10] [--file logs/trace.jsonl]
 //
-// Times come from three clocks (source-db container, Kafka Connect container, host), so a
-// difference between hops on different clocks includes any offset between those clocks.
+// Times come from two clocks: Docker's VM (source-db and Kafka Connect, as containers share
+// their kernel's clock) and the host. A difference across the two includes their offset.
 // These are single timelines for inspection, not latency statistics.
 import { parseArgs } from 'node:util';
 import { DEFAULT_TRACE_FILE } from '../shared/trace.ts';
