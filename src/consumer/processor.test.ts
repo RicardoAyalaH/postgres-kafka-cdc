@@ -224,6 +224,23 @@ describe('processor', () => {
     expect(processor.inFlightOffset).toBeNull();
   });
 
+  it('reports a failure with nothing in flight, since the failed message has finished', async () => {
+    // index.ts's shutdown reads inFlightOffset from inside onFailure to say what it waits for.
+    let seenInFlight: string | null | undefined;
+    const { processor } = setup({
+      query: async () => {
+        throw new Error('dest-db down');
+      },
+      onFailure: () => {
+        seenInFlight = processor.inFlightOffset;
+      },
+    });
+
+    await processor.eachMessage({ partition: 0, message: message('create.json', '7') });
+
+    expect(seenInFlight).toBeNull();
+  });
+
   it('traces received, applied and committed with the ids that link them to the source change', async () => {
     const { processor, deps } = setup();
 

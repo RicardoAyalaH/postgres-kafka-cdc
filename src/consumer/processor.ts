@@ -137,6 +137,10 @@ export function createProcessor(deps: ProcessorDeps): Processor {
         await inFlight;
       } catch (err) {
         stopping = true;
+        // The failed message has finished: clear it before reporting, so a shutdown started
+        // from onFailure doesn't report it as still in flight.
+        inFlight = null;
+        inFlightOffset = null;
         onFailure(message.offset, err);
       } finally {
         inFlight = null;
