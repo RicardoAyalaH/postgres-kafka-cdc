@@ -85,3 +85,48 @@ export function latencyReport(changes: readonly Change[]): LatencyReport {
     retried,
   };
 }
+
+/** One step of a change's path, timed on the first delivery's timestamps. */
+export interface HopSpan {
+  from: string;
+  to: string;
+  /** The clocks of the two timestamps; different clocks add their offset to the span. */
+  clocks: string;
+  summary: Summary | null;
+}
+
+type Times = Partial<Record<'wal' | 'debezium' | 'kafka' | 'received' | 'applied' | 'committed', number>>;
+
+const HOPS: { from: keyof Times; to: keyof Times; label: [string, string]; clocks: string }[] = [
+  { from: 'wal', to: 'debezium', label: ['WAL commit', 'Debezium'], clocks: 'source-db → Connect' },
+  { from: 'debezium', to: 'kafka', label: ['Debezium', 'Kafka record'], clocks: 'Connect' },
+  { from: 'kafka', to: 'received', label: ['Kafka record', 'consumer received'], clocks: 'Connect → host' },
+  { from: 'received', to: 'applied', label: ['consumer received', 'written'], clocks: 'host' },
+  { from: 'applied', to: 'committed', label: ['written', 'offset committed'], clocks: 'host' },
+];
+
+/**
+ * Where the time goes, per step, for the changes latencyReport measures. Uses each change's
+ * first delivery: a redelivery's steps would mix in the time it waited to be redelivered.
+ */
+export function hopBreakdown(changes: readonly Change[]): HopSpan[] {
+  const spans = HOPS.map(() => [] as number[]);
+  for (const change of changes) {
+    const first = change.attempts[0];
+    if (change.generatorCommitAt === undefined || !first) continue;
+    const times: Times = {
+      wal: change.sourceTsMs,
+      debezium: first.debeziumTsMs,
+      kafka: first.kafkaTimestampMs,
+      received: first.receivedAt,
+      applied: first.appliedAt,
+      committed: first.committedAt,
+    };
+    HOPS.forEach(({ from, to }, i) => {
+      const a = times[from];
+      const b = times[to];
+      if (a !== undefined && b !== undefined) spans[i]!.push(b - a);
+    });
+  }
+  return HOPS.map(({ label, clocks }, i) => ({ from: label[0], to: label[1], clocks, summary: summarize(spans[i]!) }));
+}

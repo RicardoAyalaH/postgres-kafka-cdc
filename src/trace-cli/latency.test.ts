@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { latencyReport, percentile, summarize } from './latency.ts';
+import { hopBreakdown, latencyReport, percentile, summarize } from './latency.ts';
 import type { Attempt, Change } from './timeline.ts';
 
 const T0 = Date.parse('2026-12-05T10:00:00.000Z'); // a generator commit time
@@ -93,5 +93,39 @@ describe('latencyReport', () => {
     expect(latencyReport([])).toEqual({
       measured: 0, noStart: 0, visible: null, notVisible: 0, done: null, notDone: 0, retried: 0,
     });
+  });
+});
+
+describe('hopBreakdown', () => {
+  /** A change whose WAL commit is at T0 - 5 and whose first delivery has Debezium's times. */
+  const traced = (attempts: Attempt[], debeziumAt = 300, kafkaAt = 450): Change => ({
+    ...change(attempts.map((a) => ({ ...a, debeziumTsMs: T0 + debeziumAt, kafkaTimestampMs: T0 + kafkaAt }))),
+    sourceTsMs: T0 - 5,
+  });
+  const byStep = (changes: Change[]) =>
+    Object.fromEntries(hopBreakdown(changes).map((h) => [`${h.from} → ${h.to}`, h.summary && [h.summary.count, h.summary.p50, h.summary.max]]));
+
+  it('splits each change into steps, labelled with the clocks they compare', () => {
+    const spans = hopBreakdown([traced([attempt(500)])]);
+
+    expect(spans.map((h) => [h.from, h.to, h.clocks, h.summary?.p50])).toEqual([
+      ['WAL commit', 'Debezium', 'source-db → Connect', 305],
+      ['Debezium', 'Kafka record', 'Connect', 150],
+      ['Kafka record', 'consumer received', 'Connect → host', 50],
+      ['consumer received', 'written', 'host', 2],
+      ['written', 'offset committed', 'host', 1],
+    ]);
+  });
+
+  it('keeps a negative span, which can only come from offsets between clocks', () => {
+    expect(byStep([traced([attempt(500)], 300, 600)])['Kafka record → consumer received']).toEqual([1, -100, -100]);
+  });
+
+  it('uses the first delivery only, and skips changes without a start or a delivery', () => {
+    const crashed = traced([attempt(500, { commit: false }), attempt(60_000, { result: 'stale' })]);
+    const steps = byStep([crashed, { ...traced([attempt(500)]), generatorCommitAt: undefined }, change([])]);
+
+    expect(steps['Kafka record → consumer received']).toEqual([1, 50, 50]);
+    expect(steps['written → offset committed']).toBeNull(); // the first delivery never committed
   });
 });
