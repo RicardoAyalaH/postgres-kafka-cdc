@@ -488,6 +488,9 @@ about it, and Connect's log (INFO level) had only its routine `1 records sent` l
 change. Now both use the declared contract, and the consumer logs the ignored columns: in a
 later run, the first event with them (offset 160) logged `source columns outside the
 contract, not copied: notes, priority` and the next (offset 161) logged nothing new.
+Dropping both columns from the source later also wrote nothing to Kafka; the next update
+(tx 924, offset 162) carried only the six contract columns, the consumer applied it without
+a log line, and `verify` reported `CONVERGED`.
 
 **A renamed column became a poison message.** `RENAME COLUMN amount TO total` wrote nothing
 to Kafka. The next update (tx 918, offset 158) carried `total` in both images. The consumer
