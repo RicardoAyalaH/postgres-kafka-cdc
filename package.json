@@ -14,6 +14,7 @@
     "slot-monitor": "node --env-file=.env src/slot-monitor/index.ts",
     "consumer": "node --env-file=.env src/consumer/index.ts",
     "trace": "node src/trace-cli/index.ts",
+    "latency": "node src/trace-cli/latency-cli.ts",
     "verify": "node --env-file=.env src/verify/index.ts",
     "check:kafka-client": "node src/check-kafka-client.ts",
     "scenario:interleave": "node --env-file=.env src/scenarios/interleave.ts",
