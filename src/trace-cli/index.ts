@@ -7,9 +7,9 @@
 // Times come from three clocks (source-db container, Kafka Connect container, host), so a
 // difference between hops on different clocks includes any offset between those clocks.
 // These are single timelines for inspection, not latency statistics.
-import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { DEFAULT_TRACE_FILE, type TraceEvent } from '../shared/trace.ts';
+import { DEFAULT_TRACE_FILE } from '../shared/trace.ts';
+import { readTrace } from './read.ts';
 import { buildTimelines, changeTime, status, type Change } from './timeline.ts';
 
 const { values: args } = parseArgs({
@@ -24,16 +24,7 @@ if (!Number.isInteger(last) || last < 1) throw new Error(`--last must be an inte
 
 // ---------- Read ----------
 
-const events: TraceEvent[] = [];
-let unreadable = 0;
-for (const line of readFileSync(args.file, 'utf8').split('\n')) {
-  if (line.trim() === '') continue;
-  try {
-    events.push(JSON.parse(line));
-  } catch {
-    unreadable++; // e.g. a line cut off by a crash mid-write
-  }
-}
+const { events, unreadable } = readTrace(args.file);
 
 const all = buildTimelines(events);
 const selected = (args.tx === undefined ? all : all.filter((c) => c.txId === args.tx)).slice(-last);
