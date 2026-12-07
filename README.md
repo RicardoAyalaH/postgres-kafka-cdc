@@ -2,8 +2,8 @@
 
 > **Work in progress.** This is a learning project, not a production system.
 > The pipeline works end to end: Postgres → Debezium → Kafka → TypeScript consumer →
-> destination Postgres, with idempotent writes. Latency measurement and the dashboard are
-> not built yet. See [Status](#status).
+> destination Postgres, with idempotent writes. End-to-end latency is measured at a low,
+> steady load on one machine; the dashboard is not built yet. See [Status](#status).
 
 A local change-data-capture (CDC) pipeline. It streams row-level changes from one
 PostgreSQL database to another in near real time, by reading the source database's
@@ -40,7 +40,7 @@ Solid lines are built and verified; dashed lines are planned.
 | Convergence check (`npm run verify`) | Built. Checks connector status, slot, consumer lag and a source/destination checksum. Run against a lagging consumer and with Connect and Kafka stopped. |
 | Source schema changes (added, defaulted and renamed columns) | Tested by hand. The replica is a declared projection of six columns; see [Findings](#findings). Type changes not tested. |
 | CI (typecheck, unit tests, DB tests, Kafka client load) | Built. Doesn't start Kafka or Debezium yet. |
-| Latency measurement (p50/p95) | Planned. No percentiles yet; see the single-run polling finding below. |
+| Latency measurement (`npm run latency`) | Measured: p50 123 ms, p95 196 ms over 300 changes at about 4 per second, on one machine. See [Findings](#findings). |
 | React dashboard | Planned |
 
 ## Prerequisites
@@ -177,7 +177,9 @@ npm run trace -- --last 5
 The slot monitor prints the slot's state every 2 seconds and appends it to
 `logs/trace.jsonl`; stop it with Ctrl+C. `npm run trace` prints, for each recent change,
 when it was committed in the source, processed by Debezium, written to Kafka, received,
-applied and committed by the consumer.
+applied and committed by the consumer. `npm run latency -- --since <time>` gives percentiles
+for the changes generated since then. Start the generator only once the consumer holds its
+partition, or the wait for the consumer is counted as latency (see Findings).
 
 **Stop or reset.** `docker compose down` stops everything and keeps the data.
 `docker compose down -v` also deletes all volumes, Kafka's included, so the next `up`
@@ -234,7 +236,7 @@ the tests can't drift from the replica's schema or privileges.
 
 | Path | What it is |
 |---|---|
-| `connect/source-orders.json` | Debezium connector config: `pgoutput` plugin, `public.orders` only, the pre-created publication, slot `debezium_orders`, topic prefix `shop` (topic `shop.public.orders`), truncates emitted (`skipped.operations: none`). |
+| `connect/source-orders.json` | Debezium connector config: `pgoutput` plugin, `public.orders` only, the pre-created publication, slot `debezium_orders`, topic prefix `shop` (topic `shop.public.orders`), truncates emitted (`skipped.operations: none`), `poll.interval.ms` 100. |
 | `db/source/init/` | Source database setup: table and `updated_at` trigger, Debezium role and publication, monitor role. |
 | `db/dest/init/` | Destination schema: the `orders` replica with `source_lsn` and `deleted` columns, and the `orders_live` view that hides deleted rows; the consumer's role. |
 | `src/generator/` | Seeded generator of inserts, updates and deletes. The same seed on the same starting data gives the same operations. |
@@ -243,7 +245,7 @@ the tests can't drift from the replica's schema or privileges.
 | `src/consumer/processor.ts` | Per-message logic: map, write, then commit. Takes the database query and the offset commit as functions, so its ordering rules are unit-tested with fakes (`processor.test.ts`). |
 | `src/consumer/mapping.ts` | Turns one Debezium event into one SQL statement: an LSN-guarded upsert for snapshot reads, inserts and updates, an LSN-guarded soft delete for deletes, nothing for tombstones. Copies only the contract's columns and reports the source columns it ignored. Throws on anything else, including a missing contract column, so the replica never silently diverges. |
 | `src/shared/orders-contract.ts` | The replica's contract: the six source columns the destination copies. The consumer's upsert and `npm run verify`'s checksum are both built from it. |
-| `src/trace-cli/` | `npm run trace`: joins the trace entries of all processes into one timeline per change (`timeline.ts`, unit-tested). |
+| `src/trace-cli/` | `npm run trace`: joins the trace entries of all processes into one timeline per change (`timeline.ts`, unit-tested). `npm run latency`: percentiles over those timelines (`latency.ts`, unit-tested). |
 | `src/scenarios/interleave.ts` | Forces overlapping transactions on the source with two connections (see Findings). |
 | `src/verify/` | `npm run verify`: fetches the readings (`index.ts`) and applies the pass/fail rules (`checks.ts`, unit-tested). |
 | `src/shared/trace.ts` | Shared trace format: one JSON line per pipeline hop, in `logs/trace.jsonl` (git-ignored). Changes are linked across hops by Postgres transaction id and WAL position (LSN). |
@@ -256,7 +258,8 @@ the tests can't drift from the replica's schema or privileges.
 | `npm run generate -- --count N --seed S --delay-ms D` | Makes N changes to `orders`, one transaction each, and logs each commit to the trace |
 | `npm run slot-monitor -- --interval-ms 2000 --slot debezium_orders` | Polls the replication slot until Ctrl+C |
 | `npm run consumer` | Reads `shop.public.orders` (group `CONSUMER_GROUP_ID`) and applies each change to `dest-db`, committing the offset after each write. Stops on any error without committing; restart it to resume. Writes `consumer.received`, `dest.applied` (applied or stale) and `consumer.committed` to the trace. Fault injection: `--crash-after-write` exits after the first write, before its commit (crash test); `--slow-write-ms N` pauses N ms (1–9999) after each write, before its commit, so a Ctrl+C lands while a message is in flight (shutdown test). |
-| `npm run trace -- --tx T --last N` | Prints per-change timelines from `logs/trace.jsonl`: source commit, Debezium, Kafka record, then each consumer attempt (received, applied or stale, committed). Redeliveries show as further attempts. Changes are told apart by transaction id, LSN and WAL commit time, so ids that repeat after `docker compose down -v` don't merge. Times come from three clocks (source-db, Kafka Connect, host), so differences include any offset between them. |
+| `npm run trace -- --tx T --last N` | Prints per-change timelines from `logs/trace.jsonl`: source commit, Debezium, Kafka record, then each consumer attempt (received, applied or stale, committed). Redeliveries show as further attempts. Changes are told apart by transaction id, LSN and WAL commit time, so ids that repeat after `docker compose down -v` don't merge. Times come from two clocks: Docker's VM (source-db and Kafka Connect, as containers share their kernel's clock) and the host, so a difference across the two includes their offset. |
+| `npm run latency -- --since T --until T` | Prints end-to-end latency (count, min, p50, p95, max) for the changes the generator committed in that window (`--until` exclusive; both optional). Two metrics, both from the generator's commit and both on the host clock: *visible*, to the first write that changed the destination row, and *done*, to the first offset commit. Changes without a generator commit (snapshot reads, changes made by hand) are counted, not measured. Also splits each change's first delivery into steps, labelled with the clocks they compare. Percentiles are nearest-rank, so every value is an observed one; below 20 values, p95 is the maximum. |
 | `npm run verify -- --timeout-ms 30000 --interval-ms 2000 --json` | Read-only. Polls until the pipeline has converged: connector and task `RUNNING` (Connect REST), slot active, consumer lag 0 on every partition (Kafka admin API), and source `orders` equal to destination `orders_live` (row count and md5). Exit code 0 converged, 1 not converged, 2 bad arguments. Each check reports expected and actual values; a reading that fails (service down) fails its check without stopping the others. A run can last up to about the timeout plus 5 s, because an attempt already started finishes. With `--json`, stdout carries only the result; use `npm run --silent` so npm's banner doesn't precede it. |
 | `npm run scenario:interleave` | Inserts three rows, then runs two overlapping-transaction cases on the source: one transaction that starts first and commits last, and one that waits for another's row lock. Prints each transaction id; check the result with `npm run verify`. |
 | `npm test` | Runs the unit tests (Vitest). No Docker needed. |
@@ -290,6 +293,16 @@ Short versions for now; fuller explanations will come as the project is finished
   base64-encoded unscaled integer that every consumer would have to decode. As a string
   (`"146.50"`) it stays exact and Postgres accepts it as-is. Rejected: `double`, which is
   lossy for money.
+- **`poll.interval.ms` 100 instead of the 500 ms default.** It cut end-to-end p50 from
+  499 to 123 ms and p95 from 811 to 196 ms (see Findings). The cost is more wake-ups while
+  idle, which wasn't measured. Rejected: the default, at four times the latency; and lower
+  values, which weren't measured.
+- **Latency is measured from the generator's commit to the destination write, on one
+  clock.** Both ends are host times, so no offset between the host and Docker's VM enters
+  the headline number; per-step times across the two clocks are reported separately and
+  labelled. The start is taken just after `COMMIT` returns, so it can only understate the
+  time from the real commit. Rejected: starting from the WAL commit time, which is on the
+  VM's clock.
 - **Idempotent writes with a per-row LSN guard.** Each destination row stores the source WAL
   position (`source_lsn`) of the last change applied to it, and every event is one upsert
   that only overwrites if the incoming LSN is newer. A redelivered or replayed event
@@ -341,9 +354,9 @@ Short versions for now; fuller explanations will come as the project is finished
 ## Findings
 
 Everything below was observed on this stack (Docker Desktop on Windows 11). Times are
-single runs, not benchmarks. Times that compare two components come from different
-clocks (source-db container, Kafka Connect container, host), so they include any offset
-between them.
+single runs, not benchmarks, except the latency percentiles, which are 3 runs of 100
+changes per setting. Times come from two clocks: Docker's VM, which source-db and Kafka
+Connect share as containers, and the host. A time between the two includes their offset.
 
 **A crash between write and commit is harmless.** With `--crash-after-write`, the
 consumer wrote offset 45 and exited before committing it. On restart, Kafka redelivered
@@ -384,7 +397,7 @@ applied, 2 tombstones), and the checksums matched, delete markers included.
 change every ~217 ms, but the consumer received them in bursts about 10 ms apart. The trace
 shows which hop groups them. Debezium's own timestamps (`ts_ms`) were already grouped about
 510 ms apart, while the WAL commit times weren't. That matches Debezium's
-`poll.interval.ms` (default 500 ms; we don't set it). The Kafka producer in Connect has
+`poll.interval.ms` (default 500 ms; not set at the time). The Kafka producer in Connect has
 `linger.ms = 5`, too small to matter. Same load (30 changes) with the interval set
 temporarily to 100 ms:
 
@@ -395,8 +408,49 @@ temporarily to 100 ms:
 
 Both delays shrank with the setting. That fits two stages that each wait up to the poll
 interval when idle; that's an inference from the numbers, not from Debezium's code. The
-connector keeps the default for now. Lowering it trades idle wake-ups for latency, and
-that choice belongs with the latency measurement.
+percentiles below, over 300 changes per setting, fit it too, and the connector now uses
+100 ms.
+
+**End-to-end latency: p50 123 ms, p95 196 ms at `poll.interval.ms` 100.** Measured with
+`npm run latency` over 3 runs of 100 changes per setting (`npm run generate -- --count 100
+--delay-ms 237`, seeds 1–3; one change every ~249 ms, about 4 per second). The consumer
+was started first and held its partition before each run started. Every run reported
+`CONVERGED`, and no change was delivered twice. *Visible* runs from the generator's commit
+to the first write that changed the destination row, on the host clock (ms):
+
+| `poll.interval.ms` | n | min | p50 | p95 | max | p50 of each run |
+|---|---|---|---|---|---|---|
+| 500 (default) | 300 | 75 | 499 | 811 | 1002 | 547, 499, 482 |
+| 100 | 300 | 27 | 123 | 196 | 225 | 122, 111, 124 |
+
+*Done* (the offset commit) was within 1 ms of *visible* at every percentile. Where the
+time goes, at 100 ms (500 ms in brackets), each change's first delivery:
+
+| Step | Clocks | p50 | p95 | max |
+|---|---|---|---|---|
+| WAL commit → Debezium | VM | 47 (252) | 98 (484) | 103 (502) |
+| Debezium → Kafka record | VM | 53 (227) | 98 (481) | 102 (502) |
+| Kafka record → consumer received | VM → host | 16 (21) | 25 (31) | 58 (59) |
+| consumer received → written | host | 4 (2) | 12 (5) | 24 (31) |
+| written → offset committed | host | 1 (0) | 1 (1) | 1 (1) |
+
+Both Debezium steps end just above the poll interval at both settings, and they are most
+of the latency even at 100 ms. The consumer's steps barely changed. Two things the numbers
+don't explain: at 500 ms the Debezium → Kafka step varied between runs (p50 339, 152 and
+167 ms; p95 486, 487 and 302 ms), and run 3, where it was shortest, also had the lowest
+end-to-end p95 (730 ms against 957 and 978); and the cost of the lower interval (more
+wake-ups while idle) wasn't measured.
+
+**A late consumer looks like pipeline latency.** Re-reading the trace of an earlier
+30-change run at 500 ms with `npm run latency` gave a p95 of 26.7 s, almost all of it in
+Kafka record → consumer received (p95 26,330 ms): the consumer received those changes
+about 26 s after they reached Kafka. Why wasn't recorded at the time; a consumer started
+after the run, or waiting for a previous member's session to expire, would both look like
+this. The per-step split shows where the time went; the end-to-end number alone doesn't.
+The runs above were started only after `kafka-consumer-groups.sh --describe --members`
+showed the consumer holding the partition. From the traces of that run and its 100 ms
+counterpart, the same tool reproduced the per-step ranges in the previous finding's table
+(4–491 and 206–324 ms; 11–100 and 2–102 ms).
 
 **Connect's status API said RUNNING through a database outage.** During
 `docker compose restart source-db`, Debezium lost its replication connection, logged
@@ -541,8 +595,14 @@ These are the ones found so far; more will be added as the project grows.
 - **Stopping on failure means a person restarts the consumer.** It runs on the host with
   no supervisor or restart policy, so after a failure it stays down until it's restarted.
   A crash also blocks the partition for about 45 s (see Findings).
-- **Per-message commits haven't been measured** for throughput; the runs so far are tens
-  of messages.
+- **Per-message commits haven't been measured** for throughput; the largest runs so far
+  are 100 changes at about 4 per second.
+- **The latency figures are for one setup and one load.** One machine (Docker Desktop on
+  Windows 11), one partition, one writer making about 4 changes per second, 300 changes per
+  setting. They say nothing about throughput or latency under load, and with nearest-rank
+  over 300 values only 15 lie above p95. The offset between the host and Docker's VM
+  wasn't measured, so the VM → host step (never below 8 ms) includes an unknown offset;
+  the headline numbers don't, since both their ends are on the host.
 - **On Windows, only Ctrl+C in a real console shuts down cleanly.** `SIGTERM` sent from Git
   Bash or `Stop-Process` ends the process immediately, like a crash. In PowerShell the prompt
   can come back before the consumer has finished its shutdown output. The consumer still
