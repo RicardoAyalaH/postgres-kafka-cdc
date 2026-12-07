@@ -12,5 +12,6 @@
   "publication.autocreate.mode": "disabled",
   "slot.name": "debezium_orders",
   "decimal.handling.mode": "string",
-  "skipped.operations": "none"
+  "skipped.operations": "none",
+  "poll.interval.ms": "100"
 }
