@@ -67,42 +67,73 @@ export function checkSlot(reading: Reading<SlotStatus>, slotName: string): Check
   };
 }
 
-export function checkConsumerLag(reading: Reading<OffsetsReading>, groupId: string): CheckResult {
-  const expected = 'lag 0 on every partition';
-  if (!reading.ok) return failedReading('consumer-lag', expected, reading.error);
-  const { ends, committed } = reading.value;
-  if (ends.length === 0) return { name: 'consumer-lag', ok: false, expected, actual: 'topic has no partitions' };
+export interface PartitionLag {
+  partition: number;
+  end: bigint;
+  /** null: the group never committed an offset for this partition. */
+  committed: bigint | null;
+  lag: bigint | null;
+}
+
+/** Offsets are bigint: Kafka offsets are 64-bit, beyond JavaScript's safe integers. */
+export type ConsumerLag =
+  | { kind: 'no-partitions' }
+  | { kind: 'end-unknown'; partition: number }
+  | { kind: 'never-committed'; missing: number[]; partitions: PartitionLag[] }
+  | { kind: 'measured'; total: bigint; partitions: PartitionLag[] };
+
+/** The consumer group's lag: log end offset minus committed offset, per partition. */
+export function consumerLag({ ends, committed }: OffsetsReading): ConsumerLag {
+  if (ends.length === 0) return { kind: 'no-partitions' };
 
   let total = 0n;
   const missing: number[] = [];
-  const parts: string[] = [];
+  const partitions: PartitionLag[] = [];
   // Driven by the topic's partitions, not by the group's commits: a group that never
   // committed (or a mistyped group id) returns no entries at all, which must not read as lag 0.
-  for (const end of ends) {
+  for (const e of ends) {
+    const end = BigInt(e.high);
     // The client returns -1 when it has no broker metadata yet (observed during broker startup).
-    if (BigInt(end.high) < 0n) {
-      return { name: 'consumer-lag', ok: false, expected, actual: `log end offset unknown for partition ${end.partition} (broker not ready?)` };
-    }
-    const commit = committed.find((c) => c.partition === end.partition);
+    if (end < 0n) return { kind: 'end-unknown', partition: e.partition };
+    const commit = committed.find((c) => c.partition === e.partition);
     // An unknown group was observed to return no entries. A known group without a commit
     // for one partition returns offset -1 in KafkaJS (from memory, not observed here);
     // both mean "never committed".
     if (!commit || BigInt(commit.offset) < 0n) {
-      missing.push(end.partition);
-      parts.push(`partition ${end.partition}: end ${end.high}, no committed offset`);
+      missing.push(e.partition);
+      partitions.push({ partition: e.partition, end, committed: null, lag: null });
       continue;
     }
-    const lag = BigInt(end.high) - BigInt(commit.offset);
+    const lag = end - BigInt(commit.offset);
     total += lag;
-    parts.push(`partition ${end.partition}: end ${end.high}, committed ${commit.offset}, lag ${lag}`);
+    partitions.push({ partition: e.partition, end, committed: BigInt(commit.offset), lag });
   }
+  return missing.length > 0 ? { kind: 'never-committed', missing, partitions } : { kind: 'measured', total, partitions };
+}
 
-  const detail = parts.join('; ');
-  if (missing.length > 0) {
-    const actual = `group ${groupId} has no committed offset for partition ${missing.join(', ')} (wrong group id, or never consumed?)`;
-    return { name: 'consumer-lag', ok: false, expected, actual, detail };
+export function checkConsumerLag(reading: Reading<OffsetsReading>, groupId: string): CheckResult {
+  const expected = 'lag 0 on every partition';
+  if (!reading.ok) return failedReading('consumer-lag', expected, reading.error);
+  const lag = consumerLag(reading.value);
+  const fail = (actual: string, detail?: string): CheckResult =>
+    ({ name: 'consumer-lag', ok: false, expected, actual, ...(detail === undefined ? {} : { detail }) });
+
+  switch (lag.kind) {
+    case 'no-partitions':
+      return fail('topic has no partitions');
+    case 'end-unknown':
+      return fail(`log end offset unknown for partition ${lag.partition} (broker not ready?)`);
+    case 'never-committed':
+      return fail(`group ${groupId} has no committed offset for partition ${lag.missing.join(', ')} (wrong group id, or never consumed?)`, describePartitions(lag.partitions));
+    case 'measured':
+      return { name: 'consumer-lag', ok: lag.total === 0n, expected, actual: `lag ${lag.total}`, detail: describePartitions(lag.partitions) };
   }
-  return { name: 'consumer-lag', ok: total === 0n, expected, actual: `lag ${total}`, detail };
+}
+
+function describePartitions(partitions: PartitionLag[]): string {
+  return partitions
+    .map((p) => `partition ${p.partition}: end ${p.end}, ` + (p.committed === null ? 'no committed offset' : `committed ${p.committed}, lag ${p.lag}`))
+    .join('; ');
 }
 
 export function checkChecksum(source: Reading<string>, dest: Reading<string>): CheckResult {

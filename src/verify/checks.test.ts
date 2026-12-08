@@ -1,7 +1,7 @@
 // The pass/fail rules of npm run verify (checks.ts), with hand-written readings.
 // The offsets and checksums mirror values read from the running pipeline.
 import { describe, expect, it } from 'vitest';
-import { checkChecksum, checkConnector, checkConsumerLag, checkSlot, type Reading } from './checks.ts';
+import { checkChecksum, checkConnector, checkConsumerLag, checkSlot, consumerLag, type Reading } from './checks.ts';
 
 const ok = <T>(value: T): Reading<T> => ({ ok: true, value });
 const failed = (error: string): Reading<never> => ({ ok: false, error });
@@ -67,7 +67,8 @@ describe('checkConsumerLag', () => {
 
   it('fails when a partition reports offset -1 (no commit)', () => {
     const r = checkConsumerLag(ok({ ends, committed: [{ partition: 0, offset: '-1' }] }), 'g');
-    expect(r.ok).toBe(false);
+    // Not just ok: false. Taken as a commit, -1 would also fail, as "lag 138".
+    expect(r).toMatchObject({ ok: false, detail: 'partition 0: end 137, no committed offset' });
   });
 
   it('checks every partition, not just the first', () => {
@@ -97,6 +98,51 @@ describe('checkConsumerLag', () => {
 
   it('fails when the topic has no partitions', () => {
     expect(checkConsumerLag(ok({ ends: [], committed: [] }), 'g').ok).toBe(false);
+  });
+});
+
+// The rule behind checkConsumerLag, as numbers: the dashboard shows it, verify formats it.
+describe('consumerLag', () => {
+  it('measures the lag per partition and in total', () => {
+    const lag = consumerLag({
+      ends: [{ partition: 0, high: '10' }, { partition: 1, high: '7' }],
+      committed: [{ partition: 0, offset: '10' }, { partition: 1, offset: '4' }],
+    });
+    expect(lag).toEqual({
+      kind: 'measured',
+      total: 3n,
+      partitions: [
+        { partition: 0, end: 10n, committed: 10n, lag: 0n },
+        { partition: 1, end: 7n, committed: 4n, lag: 3n },
+      ],
+    });
+  });
+
+  it('reports never-committed partitions instead of a lag of 0', () => {
+    const lag = consumerLag({
+      ends: [{ partition: 0, high: '10' }, { partition: 1, high: '7' }],
+      committed: [{ partition: 0, offset: '8' }, { partition: 1, offset: '-1' }],
+    });
+    expect(lag).toEqual({
+      kind: 'never-committed',
+      missing: [1],
+      partitions: [
+        { partition: 0, end: 10n, committed: 8n, lag: 2n },
+        { partition: 1, end: 7n, committed: null, lag: null },
+      ],
+    });
+  });
+
+  it('treats a group with no entries at all as never committed', () => {
+    expect(consumerLag({ ends: [{ partition: 0, high: '5' }], committed: [] })).toMatchObject({ kind: 'never-committed', missing: [0] });
+  });
+
+  it('reports an unknown log end offset', () => {
+    expect(consumerLag({ ends: [{ partition: 2, high: '-1' }], committed: [] })).toEqual({ kind: 'end-unknown', partition: 2 });
+  });
+
+  it('reports a topic without partitions', () => {
+    expect(consumerLag({ ends: [], committed: [] })).toEqual({ kind: 'no-partitions' });
   });
 });
 
