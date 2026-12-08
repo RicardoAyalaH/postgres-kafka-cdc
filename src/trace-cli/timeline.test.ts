@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { Op, TraceEvent } from '../shared/trace.ts';
+import type { Op, TraceEvent } from '../shared/trace-format.ts';
 import { buildTimelines, MATCH_TOLERANCE_MS, status } from './timeline.ts';
 
 const T0 = Date.parse('2026-11-27T00:50:23.049Z'); // a WAL commit time

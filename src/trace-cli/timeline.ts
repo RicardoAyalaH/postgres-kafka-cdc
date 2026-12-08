@@ -11,7 +11,7 @@
 //   consumer.committed entries that follow it for the same partition and offset belong to it.
 // - The generator's source.commit has no LSN. It is matched by txId, table, op and key,
 //   taking the entry closest in time to the WAL commit time.
-import type { Op, TraceEvent } from '../shared/trace.ts';
+import type { Op, TraceEvent } from '../shared/trace-format.ts';
 
 /** How far apart the generator's source.commit time and the WAL commit time may be. */
 export const MATCH_TOLERANCE_MS = 60_000;
