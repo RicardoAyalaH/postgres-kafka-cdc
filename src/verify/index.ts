@@ -14,7 +14,6 @@
 import '../consumer/check-node.ts'; // first: must run before the Kafka client loads its native binary
 import { parseArgs } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
-import kafka from '@confluentinc/kafka-javascript';
 import pg from 'pg';
 import {
   checkChecksum,
@@ -22,20 +21,8 @@ import {
   checkConsumerLag,
   checkSlot,
   type CheckResult,
-  type ConnectorStatus,
-  type OffsetsReading,
-  type Reading,
-  type SlotStatus,
 } from './checks.ts';
-import { ORDER_COLUMN_NAMES } from '../shared/orders-contract.ts';
-
-const { Kafka, logLevel } = kafka.KafkaJS;
-
-// Fixed by connect/source-orders.json (name, slot.name, topic.prefix + table).
-const CONNECTOR = 'source-orders';
-const SLOT = 'debezium_orders';
-const TOPIC = 'shop.public.orders';
-const READ_TIMEOUT_MS = 5000;
+import { SLOT, createPipelineReadings, pgCommon, read, readChecksum } from './readings.ts';
 
 // ---------- CLI arguments ----------
 
@@ -74,22 +61,9 @@ function requireEnv(name: string): string {
 
 // ---------- Clients ----------
 
-const CONNECT_URL = process.env.CONNECT_URL ?? 'http://localhost:8083';
-const GROUP_ID = requireEnv('CONSUMER_GROUP_ID');
+const pipeline = createPipelineReadings(requireEnv);
+const GROUP_ID = pipeline.groupId;
 
-// TimeZone is pinned so timestamps render the same on both sides: the checksum hashes
-// each row's text form, and timestamptz text depends on the session time zone.
-const pgCommon = { max: 1, connectionTimeoutMillis: READ_TIMEOUT_MS, query_timeout: READ_TIMEOUT_MS, options: '-c TimeZone=UTC' };
-
-// Source as cdc_monitor: pg_monitor (slot view) plus SELECT on orders.
-const sourcePool = new pg.Pool({
-  ...pgCommon,
-  host: process.env.SOURCE_POSTGRES_HOST ?? 'localhost',
-  port: Number(process.env.SOURCE_POSTGRES_PORT ?? 5433),
-  user: requireEnv('MONITOR_POSTGRES_USER'),
-  password: requireEnv('MONITOR_POSTGRES_PASSWORD'),
-  database: requireEnv('SOURCE_POSTGRES_DB'),
-});
 // Destination as cdc_consumer, which has SELECT on orders_live.
 const destPool = new pg.Pool({
   ...pgCommon,
@@ -100,92 +74,14 @@ const destPool = new pg.Pool({
   database: requireEnv('DEST_POSTGRES_DB'),
 });
 // A database restart surfaces as an error on an idle connection; the next query reconnects.
-for (const pool of [sourcePool, destPool]) pool.on('error', () => {});
-
-const admin = new Kafka({
-  kafkaJS: { brokers: (process.env.KAFKA_BROKERS ?? 'localhost:29092').split(','), logLevel: logLevel.NOTHING },
-}).admin();
-let adminConnected = false;
-
-// ---------- Readings ----------
-
-/** Runs one reading; any error becomes a failed reading instead of ending the run. */
-async function read<T>(fn: () => Promise<T>): Promise<Reading<T>> {
-  try {
-    return { ok: true, value: await fn() };
-  } catch (err) {
-    return { ok: false, error: describeError(err) };
-  }
-}
-
-/** The message plus its cause: fetch reports "fetch failed" and puts the reason (e.g. ECONNREFUSED) in `cause`. */
-function describeError(err: unknown): string {
-  if (!(err instanceof Error)) return String(err);
-  const cause = err.cause as { code?: string; message?: string } | undefined;
-  const reason = cause?.code ?? cause?.message;
-  return reason ? `${err.message} (${reason})` : err.message || String(err);
-}
-
-async function readConnector(): Promise<ConnectorStatus> {
-  const res = await fetch(`${CONNECT_URL}/connectors/${CONNECTOR}/status`, { signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
-  // Observed for a few seconds after Connect restarts: REST is up but the worker has not
-  // yet read the connector configs back from its Kafka topic.
-  if (res.status === 404) throw new Error(`connector ${CONNECTOR} not found (not registered, or Connect still loading its configs)`);
-  if (!res.ok) throw new Error(`HTTP ${res.status} from Connect REST`);
-  return (await res.json()) as ConnectorStatus;
-}
-
-async function readSlot(): Promise<SlotStatus> {
-  const { rows } = await sourcePool.query<{ active: boolean; confirmed_lag_bytes: string | null }>(
-    `SELECT active, pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) AS confirmed_lag_bytes
-     FROM pg_replication_slots WHERE slot_name = $1`,
-    [SLOT],
-  );
-  const row = rows[0];
-  if (!row) return null;
-  return { active: row.active, confirmedLagBytes: row.confirmed_lag_bytes === null ? null : Number(row.confirmed_lag_bytes) };
-}
-
-async function readOffsets(): Promise<OffsetsReading> {
-  if (!adminConnected) {
-    await admin.connect();
-    adminConnected = true;
-  }
-  const ends = await admin.fetchTopicOffsets(TOPIC, { timeout: READ_TIMEOUT_MS, isolationLevel: kafka.KafkaJS.IsolationLevel.READ_UNCOMMITTED });
-  // Observed while the broker is starting (the port accepts, then hangs up): this call
-  // returns offset -1 instead of failing. Calling fetchOffsets right after that crashed
-  // the process with a segfault in the client's native code (5 of 5 runs; root cause not
-  // identified), so stop here and let the next attempt retry.
-  const unknown = ends.filter((e) => BigInt(e.high) < 0n);
-  if (unknown.length > 0) {
-    throw new Error(`log end offset unknown for partition ${unknown.map((e) => e.partition).join(', ')} (broker not ready?)`);
-  }
-  const groups = await admin.fetchOffsets({ groupId: GROUP_ID, topics: [TOPIC], timeout: READ_TIMEOUT_MS });
-  return {
-    ends: ends.map((e) => ({ partition: e.partition, high: e.high })),
-    committed: (groups[0]?.partitions ?? []).map((p) => ({ partition: p.partition, offset: p.offset })),
-  };
-}
-
-// The contract's columns on both sides (orders_live is the view without delete markers), so
-// "converged" means the replica matches on the columns it promises to copy; source columns
-// outside the contract aren't compared. The source's deleted rows are really gone, so they
-// match the destination's hidden markers.
-const checksumSql = (table: string) => `
-  SELECT count(*) || ' rows, md5 ' || coalesce(md5(string_agg(t::text, '|' ORDER BY id)), 'of nothing')
-  FROM (SELECT ${ORDER_COLUMN_NAMES.join(', ')} FROM ${table}) t`;
-
-async function readChecksum(pool: pg.Pool, table: string): Promise<string> {
-  const { rows } = await pool.query<{ '?column?': string }>(checksumSql(table));
-  return rows[0]!['?column?'];
-}
+destPool.on('error', () => {});
 
 async function runChecks(): Promise<CheckResult[]> {
   const [connector, slot, offsets, source, dest] = await Promise.all([
-    read(readConnector),
-    read(readSlot),
-    read(readOffsets),
-    read(() => readChecksum(sourcePool, 'public.orders')),
+    read(pipeline.readConnector),
+    read(pipeline.readSlot),
+    read(pipeline.readOffsets),
+    read(() => readChecksum(pipeline.sourcePool, 'public.orders')),
     read(() => readChecksum(destPool, 'orders_live')),
   ]);
   return [checkConnector(connector), checkSlot(slot, SLOT), checkConsumerLag(offsets, GROUP_ID), checkChecksum(source, dest)];
@@ -223,5 +119,5 @@ if (JSON_OUTPUT) {
 }
 
 // Best-effort cleanup; the exit code is what callers rely on.
-await Promise.allSettled([sourcePool.end(), destPool.end(), adminConnected ? admin.disconnect() : Promise.resolve()]);
+await Promise.allSettled([pipeline.close(), destPool.end()]);
 process.exit(ok ? 0 : 1);
