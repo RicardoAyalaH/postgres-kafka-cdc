@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hopBreakdown, latencyReport, percentile, summarize } from './latency.ts';
+import { hopBreakdown, latencyReport, percentile, stepTimes, summarize } from './latency.ts';
 import type { Attempt, Change } from './timeline.ts';
 
 const T0 = Date.parse('2026-12-05T10:00:00.000Z'); // a generator commit time
@@ -127,5 +127,18 @@ describe('hopBreakdown', () => {
 
     expect(steps['Kafka record → consumer received']).toEqual([1, 50, 50]);
     expect(steps['written → offset committed']).toBeNull(); // the first delivery never committed
+  });
+});
+
+// The per-change durations behind hopBreakdown, which the dashboard shows for each change.
+describe('stepTimes', () => {
+  it('gives one change its duration per step, undefined where a timestamp is missing', () => {
+    const c: Change = { ...change([{ ...attempt(500, { commit: false }), kafkaTimestampMs: T0 + 450 }], null), sourceTsMs: T0 - 5 };
+    // No Debezium time: both steps around it are unknown. A snapshot read (no start) still has steps.
+    expect(stepTimes(c)).toEqual([undefined, undefined, 50, 2, undefined]);
+  });
+
+  it('has no steps for a change that was not delivered', () => {
+    expect(stepTimes(change([]))).toEqual([]);
   });
 });

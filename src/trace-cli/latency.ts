@@ -108,28 +108,40 @@ const HOPS: { from: keyof Times; to: keyof Times; label: [string, string]; clock
   { from: 'applied', to: 'committed', label: ['written', 'offset committed'], clocks: 'host' },
 ];
 
+/** The steps of a change's path, in order, as hopBreakdown and stepTimes report them. */
+export const STEPS: readonly { from: string; to: string; clocks: string }[] = HOPS.map(({ label, clocks }) => ({ from: label[0], to: label[1], clocks }));
+
 /**
- * Where the time goes, per step, for the changes latencyReport measures. Uses each change's
- * first delivery: a redelivery's steps would mix in the time it waited to be redelivered.
+ * One change's duration per step (in STEPS order), on its first delivery: a redelivery's
+ * steps would mix in the time it waited to be redelivered. undefined where a timestamp is
+ * missing; an empty list if the change wasn't delivered.
  */
+export function stepTimes(change: Change): (number | undefined)[] {
+  const first = change.attempts[0];
+  if (!first) return [];
+  const times: Times = {
+    wal: change.sourceTsMs,
+    debezium: first.debeziumTsMs,
+    kafka: first.kafkaTimestampMs,
+    received: first.receivedAt,
+    applied: first.appliedAt,
+    committed: first.committedAt,
+  };
+  return HOPS.map(({ from, to }) => {
+    const a = times[from];
+    const b = times[to];
+    return a !== undefined && b !== undefined ? b - a : undefined;
+  });
+}
+
+/** Where the time goes, per step, for the changes latencyReport measures. */
 export function hopBreakdown(changes: readonly Change[]): HopSpan[] {
   const spans = HOPS.map(() => [] as number[]);
   for (const change of changes) {
-    const first = change.attempts[0];
-    if (change.generatorCommitAt === undefined || !first) continue;
-    const times: Times = {
-      wal: change.sourceTsMs,
-      debezium: first.debeziumTsMs,
-      kafka: first.kafkaTimestampMs,
-      received: first.receivedAt,
-      applied: first.appliedAt,
-      committed: first.committedAt,
-    };
-    HOPS.forEach(({ from, to }, i) => {
-      const a = times[from];
-      const b = times[to];
-      if (a !== undefined && b !== undefined) spans[i]!.push(b - a);
+    if (change.generatorCommitAt === undefined) continue;
+    stepTimes(change).forEach((ms, i) => {
+      if (ms !== undefined) spans[i]!.push(ms);
     });
   }
-  return HOPS.map(({ label, clocks }, i) => ({ from: label[0], to: label[1], clocks, summary: summarize(spans[i]!) }));
+  return STEPS.map((step, i) => ({ ...step, summary: summarize(spans[i]!) }));
 }
