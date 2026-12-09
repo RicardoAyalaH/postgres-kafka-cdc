@@ -72,6 +72,20 @@ describe('buildTimelines', () => {
     ]);
   });
 
+  // Two quick updates of one row, in two transactions. With the VM clock a few ms ahead of
+  // the host, the commit closest in time to the first change belongs to the second.
+  it('matches a change only to a commit of its own transaction, even when another is closer', () => {
+    const first = { txId: '901', op: 'u', id: '18', lsn: '100' } as const;
+    const second = { txId: '902', op: 'u', id: '18', lsn: '200' } as const;
+    const changes = buildTimelines([
+      commit(T0 + 3, first),
+      commit(T0 + 8, second),
+      ...attempt(T0 + 300, '50', first, T0 + 6),
+      ...attempt(T0 + 310, '51', second, T0 + 11),
+    ]);
+    expect(changes.map((c) => [c.txId, c.generatorCommitAt])).toEqual([['901', T0 + 3], ['902', T0 + 8]]);
+  });
+
   it('lists a generator commit the consumer has not received', () => {
     const [change] = buildTimelines([commit(T0, insert23)]);
 

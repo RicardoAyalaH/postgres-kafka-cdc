@@ -110,13 +110,22 @@ export function buildTimelines(events: TraceEvent[]): Change[] {
   }
 
   // Match each consumed change to the generator commit closest to its WAL commit time.
+  // Candidates are looked up by txId: comparing every change with every commit took
+  // ~200 ms for 3,600 changes (measured), too slow for the dashboard, which reruns this.
+  const commitsByTx = new Map<string | undefined, TraceEvent[]>();
+  for (const c of commits) {
+    const list = commitsByTx.get(c.txId);
+    if (list) list.push(c);
+    else commitsByTx.set(c.txId, [c]);
+  }
   const used = new Set<TraceEvent>();
   for (const change of changes.values()) {
     if (change.sourceTsMs === undefined) continue;
     let best: TraceEvent | undefined;
     let bestGap = Infinity;
-    for (const c of commits) {
-      if (used.has(c) || c.txId !== change.txId || c.table !== change.table || c.op !== change.op) continue;
+    // In file order, as before, so ties still go to the earlier commit.
+    for (const c of commitsByTx.get(change.txId) ?? []) {
+      if (used.has(c) || c.table !== change.table || c.op !== change.op) continue;
       if (!sameKey(c.key, change.key)) continue;
       const gap = Math.abs(Date.parse(c.ts) - change.sourceTsMs);
       if (gap <= MATCH_TOLERANCE_MS && gap < bestGap) [best, bestGap] = [c, gap];
