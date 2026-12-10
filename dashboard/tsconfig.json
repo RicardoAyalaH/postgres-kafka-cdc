@@ -8,7 +8,8 @@
     "module": "esnext",
     "moduleResolution": "bundler",
     "jsx": "react-jsx",
-    "types": [],
+    // Vite's browser-side declarations (CSS imports, import.meta.env); no Node types.
+    "types": ["vite/client"],
 
     "strict": true,
     "noUncheckedIndexedAccess": true,

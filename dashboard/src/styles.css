@@ -1,0 +1,64 @@
+/* Surfaces and text follow the light/dark theme; status colors are fixed in both, and
+   always come with an icon and a label (on light, warning is below 3:1 contrast). */
+:root {
+  color-scheme: light;
+  --surface: #ffffff;
+  --surface-2: #f6f6f6;
+  --border: #e3e3e3;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --good: #0aac23;
+  --warning: #fbb315;
+  --critical: #dc3c3d;
+  --unknown: #9c9c9c;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  color: var(--text-primary);
+  background: var(--surface);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --surface: #191919;
+    --surface-2: #222222;
+    --border: #333333;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+  }
+}
+
+body { margin: 0; }
+main { max-width: 1200px; margin: 0 auto; padding: 16px 24px 48px; }
+header { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+h1 { font-size: 20px; margin: 8px 0; }
+h2 { font-size: 15px; font-weight: 600; margin: 28px 0 10px; }
+code { font-size: 13px; }
+
+.muted { color: var(--text-secondary); }
+.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.strong { font-weight: 600; }
+
+.status { display: inline-flex; align-items: center; gap: 6px; }
+.status-icon {
+  display: inline-grid; place-items: center;
+  width: 16px; height: 16px; border-radius: 50%;
+  font-size: 11px; font-weight: 700; color: #191919;
+}
+.status-good .status-icon { background: var(--good); color: #ffffff; }
+.status-warning .status-icon { background: var(--warning); }
+.status-critical .status-icon { background: var(--critical); color: #ffffff; }
+.status-unknown .status-icon { background: var(--unknown); }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.tile { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+.tile-label { font-size: 13px; color: var(--text-secondary); margin-bottom: 6px; }
+.tile-value { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile-value .status { font-size: 15px; font-weight: 500; }
+.tile-note { font-size: 12px; color: var(--text-secondary); margin-top: 6px; }
+
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+caption { text-align: left; font-size: 13px; color: var(--text-secondary); padding-bottom: 6px; }
+th, td { padding: 6px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { text-align: left; font-weight: 600; }
+th.num { text-align: right; }
+.clock { font-size: 11px; font-weight: 400; }
+.scroll { overflow-x: auto; }
