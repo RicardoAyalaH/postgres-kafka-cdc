@@ -1,4 +1,5 @@
-# Type check, unit tests, and the database tests against dest-db's empty test database.
+# Type check, unit tests, the dashboard's type check and build, and the database tests
+# against dest-db's empty test database.
 # The pipeline itself (Kafka, Debezium, consumer) is not started here yet; only the Kafka
 # client's native binding is loaded.
 name: CI
@@ -31,6 +32,10 @@ jobs:
         with:
           node-version-file: .node-version
           cache: npm
+          # Both lockfiles, so a change to either refreshes the cached npm downloads.
+          cache-dependency-path: |
+            package-lock.json
+            dashboard/package-lock.json
 
       # Placeholder credentials only (the file is committed); the tests read .env.
       - name: Create .env from .env.example
@@ -55,6 +60,15 @@ jobs:
 
       - name: Unit tests
         run: npm test
+
+      # The dashboard is its own package (dashboard/package-lock.json). Its build type-checks
+      # dashboard/src and the root modules it imports under browser settings (DOM types, no
+      # Node types), which the root type check doesn't, then bundles it.
+      - name: Install dashboard dependencies
+        run: npm ci --prefix dashboard
+
+      - name: Dashboard type check and build
+        run: npm --prefix dashboard run build
 
       - name: Wait for dest-db
         run: docker compose up -d --wait dest-db
