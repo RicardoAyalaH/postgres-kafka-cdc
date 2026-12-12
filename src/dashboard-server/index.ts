@@ -14,14 +14,21 @@
 // checksum: it hashes both tables). They have no id, so a browser's last event id stays a
 // byte offset in the file.
 //
+// Every other GET serves the built dashboard from dashboard/dist (npm run build there), so
+// the page and /events share one origin. During development Vite serves the page instead and
+// proxies /events here.
+//
 // Limitation: a browser that reads slower than lines arrive makes Node buffer the difference
 // (res.write's return value is ignored). At this project's event rates that is a few KB.
 import '../consumer/check-node.ts'; // first: must run before the Kafka client loads its native binary
 import { closeSync, openSync, readSync, statSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { resolve } from 'node:path';
 import { DEFAULT_TRACE_FILE } from '../shared/trace.ts';
 import { createPipelineReadings, read } from '../verify/readings.ts';
 import { formatEvent, resumeOffset, windowStart } from './sse.ts';
+import { staticTarget } from './static.ts';
 import { emptyTail, nextReadPosition, splitLines, wasTruncated, type Line } from './tail.ts';
 
 const FILE = process.env.TRACE_FILE ?? DEFAULT_TRACE_FILE;
@@ -32,6 +39,7 @@ const HEARTBEAT_MS = 15_000;
 const WINDOW_MS = 15 * 60_000;
 const RETRY_MS = 2_000;
 const STATUS_MS = 2_000;
+const DIST = resolve(import.meta.dirname, '../../dashboard/dist');
 
 const pipeline = createPipelineReadings((name) => {
   const value = process.env[name];
@@ -162,16 +170,43 @@ function handleEvents(req: IncomingMessage, res: ServerResponse): void {
   });
 }
 
+// Async, unlike the trace reads above: nothing here has to happen in one event-loop turn.
+async function handleStatic(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const target = staticTarget(req.url ?? '/', DIST);
+  if (target.kind === 'bad-request') return void res.writeHead(400, { 'Content-Type': 'text/plain' }).end('bad request\n');
+  if (target.kind === 'not-found') return void res.writeHead(404, { 'Content-Type': 'text/plain' }).end('not found\n');
+  let body: Buffer;
+  try {
+    body = await readFile(target.path);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'EISDIR') {
+      log(`reading ${target.path} failed: ${String(err)}`);
+      return void res.writeHead(500, { 'Content-Type': 'text/plain' }).end('internal error\n');
+    }
+    const hint = target.path === resolve(DIST, 'index.html') ? ' (dashboard not built: run npm run build in dashboard/)' : '';
+    return void res.writeHead(404, { 'Content-Type': 'text/plain' }).end(`not found${hint}\n`);
+  }
+  res.writeHead(200, {
+    'Content-Type': target.contentType,
+    'Content-Length': body.length,
+    'Cache-Control': target.cacheControl,
+    'X-Content-Type-Options': 'nosniff', // never guess a type from the content
+  });
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+
 const server = createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/events') return handleEvents(req, res);
-  res.writeHead(404, { 'Content-Type': 'text/plain' }).end('not found\n');
+  if (req.method === 'GET' || req.method === 'HEAD') return void handleStatic(req, res);
+  res.writeHead(405, { 'Content-Type': 'text/plain', Allow: 'GET, HEAD' }).end('method not allowed\n');
 });
 
 const pollTimer = setInterval(poll, POLL_MS);
 // A comment line: browsers ignore it, but it keeps idle connections from being timed out.
 const heartbeatTimer = setInterval(() => broadcast(': ping\n\n'), HEARTBEAT_MS);
 
-server.listen(PORT, HOST, () => log(`listening on http://${HOST}:${PORT}/events`));
+server.listen(PORT, HOST, () => log(`listening on http://${HOST}:${PORT}/ (dashboard from ${DIST})`));
 
 function shutdown(): void {
   clearInterval(pollTimer);
