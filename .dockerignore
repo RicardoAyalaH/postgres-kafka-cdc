@@ -1,0 +1,16 @@
+# Keep the build context to what the image needs. Above all, never send .env:
+# COPY would put its passwords into an image layer.
+.env
+.env.*
+.git
+.github
+.githooks
+node_modules
+dashboard
+logs
+docs
+fixtures
+connect
+db
+*.md
+src/**/*.test.ts
