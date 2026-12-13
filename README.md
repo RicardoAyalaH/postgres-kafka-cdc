@@ -2,8 +2,8 @@
 
 > **Work in progress.** This is a learning project, not a production system.
 > The pipeline works end to end: Postgres → Debezium → Kafka → TypeScript consumer →
-> destination Postgres, with idempotent writes. End-to-end latency is measured at a low,
-> steady load on one machine; the dashboard is not built yet. See [Status](#status).
+> destination Postgres, with idempotent writes and a live dashboard. End-to-end latency is
+> measured at a low, steady load on one machine. See [Status](#status).
 
 A local change-data-capture (CDC) pipeline. It streams row-level changes from one
 PostgreSQL database to another in near real time, by reading the source database's
@@ -17,10 +17,20 @@ flowchart LR
     mon["Slot monitor<br/>(npm run slot-monitor)"] -. polls .-> src
     kafka -- "group cdc-dest-orders<br/>commit after each write" --> consumer["TypeScript consumer<br/>(npm run consumer)"]
     consumer -- "LSN-guarded upserts<br/>as cdc_consumer" --> dest[("dest-db<br/>Postgres 17")]
-    consumer -.-> dash["React dashboard over SSE<br/>(planned)"]
+    gen -. append .-> trace[/"logs/trace.jsonl"/]
+    mon -. append .-> trace
+    consumer -. append .-> trace
+    trace -- "tailed every 100 ms" --> dashsrv["Dashboard server<br/>(npm run dashboard-server)<br/>127.0.0.1:8787"]
+    dashsrv -- "SSE /events<br/>+ the built page" --> browser["React dashboard<br/>(browser)"]
 ```
 
-Solid lines are built and verified; dashed lines are planned.
+Solid lines carry the data; dotted lines are monitoring and the trace. Every process
+appends one JSON line per step of a change to `logs/trace.jsonl`; the dashboard server
+streams that file to the browser. While a browser is connected, the server also reads the
+connector's status, the slot and the consumer group's offsets every 2 s, the same readings
+`npm run verify` uses (not drawn).
+
+![The dashboard during a run of about 4 changes per second: health tiles, latency of the changes committed in the last 60 s, where that time goes, and the latest changes](docs/dashboard.png)
 
 ## Status
 
@@ -39,21 +49,23 @@ Solid lines are built and verified; dashed lines are planned.
 | Per-change trace timelines (`npm run trace`) | Built |
 | Convergence check (`npm run verify`) | Built. Checks connector status, slot, consumer lag and a source/destination checksum. Run against a lagging consumer and with Connect and Kafka stopped. |
 | Source schema changes (added, defaulted and renamed columns) | Tested by hand. The replica is a declared projection of six columns; see [Findings](#findings). Type changes not tested. |
-| CI (typecheck, unit tests, DB tests, Kafka client load) | Built. Doesn't start Kafka or Debezium yet. |
+| CI (typecheck, unit tests, DB tests, Kafka client load, dashboard build) | Built. Doesn't start Kafka or Debezium yet. |
 | Latency measurement (`npm run latency`) | Measured: p50 123 ms, p95 196 ms over 300 changes at about 4 per second, on one machine. See [Findings](#findings). |
-| React dashboard | Planned |
+| Live dashboard (React, Server-Sent Events) | Built. Health, rolling latency and the latest changes. Reconnect tested by killing its server mid-run. See [Findings](#findings). |
 
 ## Prerequisites
 
 - Docker with Docker Compose v2
-- Node.js 24, for the scripts that run on the host (consumer, generator, slot monitor). The version
+- Node.js 24, for the scripts that run on the host (consumer, generator, slot monitor,
+  dashboard server) and to build the dashboard. The version
   is pinned in `.node-version`, which version managers such as fnm or nvm read. Node 24
   rather than the newer Node 26 LTS, because the Kafka client used by the consumer ships
   prebuilt native binaries only up to Node 24 (as of `@confluentinc/kafka-javascript` 1.11.0).
 - `curl`. On Windows PowerShell, type `curl.exe`, because plain `curl` is an alias for
   `Invoke-WebRequest` there. Git Bash works as-is.
 
-Free host ports needed: 5433, 5434, 8083, 29092, and 8080 for the optional UI.
+Free host ports needed: 5433, 5434, 8083, 29092 and 8787 (dashboard); 8080 for the optional
+Kafka UI and 5180 for the dashboard's development server.
 
 ## Run it
 
@@ -117,16 +129,36 @@ printing one line per message (`applied`, `stale, skipped by LSN guard`, or `tom
 Leave it running. Stop it with Ctrl+C: it finishes the message in progress, commits it,
 leaves the group and exits. Restarting resumes from the last committed offset.
 
-**6. Make some changes** in the first terminal:
+**6. Start the dashboard** in a third terminal. Optional, but it's the easiest way to watch
+the pipeline:
+
+```sh
+npm --prefix dashboard install
+npm --prefix dashboard run build
+npm run dashboard-server
+```
+
+The first two commands install the dashboard's own dependencies (React, Vite) and build it
+into `dashboard/dist`; run them once per clone and again after changing the dashboard. Then
+open <http://127.0.0.1:8787>. The page shows the last 15 minutes of the trace, then each
+change as it moves through the pipeline. The latency tiles cover only changes the generator
+committed in the last 60 s, so they stay empty until step 7. The server listens on
+127.0.0.1 only; stop it with Ctrl+C.
+
+To work on the dashboard itself, run `npm --prefix dashboard run dev` as well and open
+<http://localhost:5180>: Vite serves the page with hot reload and forwards `/events` to the
+dashboard server, which must be running.
+
+**7. Make some changes** in the first terminal:
 
 ```sh
 npm run generate -- --count 20 --seed 1 --delay-ms 250
 ```
 
-The consumer prints each change shortly after its commit: in one measured run, 0.3 to
-0.8 s (see [Findings](#findings) for where that time goes).
+The consumer prints each change shortly after its commit, and the dashboard lists it. For
+numbers in the latency tiles, keep changes coming for a minute, e.g. `--count 400`.
 
-**7. Check that the destination has caught up:**
+**8. Check that the destination has caught up:**
 
 ```sh
 npm run verify
@@ -148,7 +180,7 @@ docker compose exec dest-db psql -U cdc_dest -d shop_replica -c "select id, stat
 `orders_live` is a view that hides deleted rows. The `orders` table under it keeps them as
 markers (`deleted = true`) together with the LSN of the change that deleted them.
 
-**8. Optional: watch the events in Kafka.** Either read the topic from the start with Kafka's
+**9. Optional: watch the events in Kafka.** Either read the topic from the start with Kafka's
 console consumer:
 
 ```sh
@@ -167,7 +199,7 @@ docker compose --profile tools up -d
 
 Then open <http://localhost:8080>. The UI is configured read-only.
 
-**9. Optional: watch the replication slot and the trace.**
+**10. Optional: watch the replication slot and the trace.**
 
 ```sh
 npm run slot-monitor
@@ -247,7 +279,10 @@ the tests can't drift from the replica's schema or privileges.
 | `src/shared/orders-contract.ts` | The replica's contract: the six source columns the destination copies. The consumer's upsert and `npm run verify`'s checksum are both built from it. |
 | `src/trace-cli/` | `npm run trace`: joins the trace entries of all processes into one timeline per change (`timeline.ts`, unit-tested). `npm run latency`: percentiles over those timelines (`latency.ts`, unit-tested). |
 | `src/scenarios/interleave.ts` | Forces overlapping transactions on the source with two connections (see Findings). |
-| `src/verify/` | `npm run verify`: fetches the readings (`index.ts`) and applies the pass/fail rules (`checks.ts`, unit-tested). |
+| `src/verify/` | `npm run verify`: fetches the readings (`readings.ts`, also used by the dashboard server) and applies the pass/fail rules (`checks.ts`, unit-tested). |
+| `src/dashboard-server/` | `npm run dashboard-server`: follows `logs/trace.jsonl` by byte offset (`tail.ts`), streams it as Server-Sent Events on `/events` (`sse.ts`), sends status readings every 2 s while a browser is connected, and serves the built dashboard (`static.ts`). Unit-tested. |
+| `src/dashboard-state/` | The dashboard's logic, with no Node or React imports: a reducer over the server's messages (`state.ts`) and the view derived from it (`view.ts`): changes of the last 15 minutes, latency over the last 60 s, consumer lag. It builds timelines and percentiles with the same code as `npm run latency`. Unit-tested with the root's tests. |
+| `dashboard/` | The Vite + React page, with its own `package.json`: `useDashboard.ts` (the `EventSource`, messages applied in one batch per animation frame) and `App.tsx`. Built into `dashboard/dist` (git-ignored). |
 | `src/shared/trace.ts` | Shared trace format: one JSON line per pipeline hop, in `logs/trace.jsonl` (git-ignored). Changes are linked across hops by Postgres transaction id and WAL position (LSN). |
 | `fixtures/debezium/` | Real Debezium messages (snapshot read, create, update, delete, tombstone, truncate, and updates after three source schema changes) used as test inputs. `src/consumer/fixtures.test.ts` checks the format assumptions the consumer relies on. |
 
@@ -261,15 +296,18 @@ the tests can't drift from the replica's schema or privileges.
 | `npm run trace -- --tx T --last N` | Prints per-change timelines from `logs/trace.jsonl`: source commit, Debezium, Kafka record, then each consumer attempt (received, applied or stale, committed). Redeliveries show as further attempts. Changes are told apart by transaction id, LSN and WAL commit time, so ids that repeat after `docker compose down -v` don't merge. Times come from two clocks: Docker's VM (source-db and Kafka Connect, as containers share their kernel's clock) and the host, so a difference across the two includes their offset. |
 | `npm run latency -- --since T --until T` | Prints end-to-end latency (count, min, p50, p95, max) for the changes the generator committed in that window (`--until` exclusive; both optional). Two metrics, both from the generator's commit and both on the host clock: *visible*, to the first write that changed the destination row, and *done*, to the first offset commit. Changes without a generator commit (snapshot reads, changes made by hand) are counted, not measured. Also splits each change's first delivery into steps, labelled with the clocks they compare. Percentiles are nearest-rank, so every value is an observed one; below 20 values, p95 is the maximum. |
 | `npm run verify -- --timeout-ms 30000 --interval-ms 2000 --json` | Read-only. Polls until the pipeline has converged: connector and task `RUNNING` (Connect REST), slot active, consumer lag 0 on every partition (Kafka admin API), and source `orders` equal to destination `orders_live` (row count and md5). Exit code 0 converged, 1 not converged, 2 bad arguments. Each check reports expected and actual values; a reading that fails (service down) fails its check without stopping the others. A run can last up to about the timeout plus 5 s, because an attempt already started finishes. With `--json`, stdout carries only the result; use `npm run --silent` so npm's banner doesn't precede it. |
+| `npm run dashboard-server` | Serves the dashboard on <http://127.0.0.1:8787> until Ctrl+C. `DASHBOARD_PORT` changes the port, but the development server's proxy expects 8787. A new browser gets the last 15 minutes of `logs/trace.jsonl`; a reconnecting one gets the lines after its last event id. Needs `npm --prefix dashboard run build` first for the page; `/events` works without it. |
+| `npm --prefix dashboard run build` / `run dev` | Type-checks and builds the page into `dashboard/dist` / serves it with hot reload on port 5180, forwarding `/events` to the dashboard server. |
 | `npm run scenario:interleave` | Inserts three rows, then runs two overlapping-transaction cases on the source: one transaction that starts first and commits last, and one that waits for another's row lock. Prints each transaction id; check the result with `npm run verify`. |
 | `npm test` | Runs the unit tests (Vitest). No Docker needed. |
 | `npm run test:db` | Runs the mapped SQL against the test database on `dest-db` (`DEST_TEST_POSTGRES_DB`), connected as `cdc_consumer` (needs `docker compose up -d dest-db`). Each test runs in a transaction that is rolled back, so the database stays empty; the run refuses to start if it isn't, or if it's pointed at the replica. |
 | `npm run check:kafka-client` | Loads the Kafka client's native binding and prints its librdkafka version. Fails if the prebuilt binary is missing or can't be loaded. |
 | `npm run typecheck` | Type-checks with `tsc`. Node runs the `.ts` files directly by stripping types, so there is no build step. |
 
-Optional pre-commit hook: `git config core.hooksPath .githooks` makes git run `typecheck` and
-`npm test` before each commit (`.githooks/pre-commit`). It's per clone and can be skipped with
-`--no-verify`, so it complements CI rather than replacing it.
+Optional pre-commit hook: `git config core.hooksPath .githooks` makes git run `typecheck`,
+`npm test` and the dashboard build (`tsc && vite build`) before each commit
+(`.githooks/pre-commit`); it needs `npm --prefix dashboard install` once. It's per clone and
+can be skipped with `--no-verify`, so it complements CI rather than replacing it.
 
 CI (`.github/workflows/ci.yml`, GitHub Actions) runs the same checks plus `npm run test:db` and
 `npm run check:kafka-client` on every pull request and push to `master`. The tests never
@@ -350,6 +388,49 @@ Short versions for now; fuller explanations will come as the project is finished
 - **`@confluentinc/kafka-javascript`** (librdkafka wrapped as a native add-on) as the Kafka
   client. Rejected: KafkaJS, which is no longer maintained. The cost is the native binary,
   which is why Node is pinned to 24.
+
+The dashboard:
+
+- **It reads the trace file, not a metrics system.** Every process already appends one JSON
+  line per step of a change to `logs/trace.jsonl`, so the dashboard server only has to follow
+  that file. Rejected: OpenTelemetry with Jaeger, or Prometheus with Grafana, which is what a
+  production system would use, but each adds services and configuration for one page; and a
+  trace topic in Kafka, Postgres `LISTEN/NOTIFY` or a second consumer group, which all add
+  moving parts to the pipeline being watched.
+- **A thin server, the logic in the browser.** The server relays trace lines and status
+  readings; the browser joins them into changes and computes the percentiles, with the
+  same modules as `npm run latency` and `npm run verify` (`src/dashboard-state/` imports
+  them, and has no Node or React imports so the page can bundle it). So the tiles and the
+  CLI can't disagree on what latency or consumer lag means. Rejected: computing the view on
+  the server, which would duplicate that logic or make the server stateful per browser.
+- **Server-Sent Events with byte offsets as event ids.** Each event's id is the file offset
+  just past its line. A reconnecting browser sends it back as `Last-Event-ID`, and the server
+  sends exactly the lines after it (see Findings). The server checks that the offset is the
+  start of a line before trusting it. SSE rather than WebSockets because the data flows one
+  way and the browser's `EventSource` already reconnects and sends `Last-Event-ID`.
+- **The server reads the file synchronously, on purpose.** A new browser's catch-up reads up
+  to exactly where the follower has got, and the browser joins the broadcast in the same
+  turn of the event loop, so no line can be appended in between, lost or sent twice. Async
+  reads would open that gap. Static files are read asynchronously, since their order
+  doesn't matter.
+- **Hand-written static serving.** About 30 lines with `node:fs` and `node:path`: decode the
+  path, resolve it under `dashboard/dist`, and refuse it if the result is outside; only
+  whitelisted extensions; hashed `assets/` files cached as immutable, `index.html`
+  revalidated. Rejected: `serve-static`, a dependency for 30 lines; and cleaning `..` out of
+  the string instead of checking the resolved path, which misses encoded separators (see
+  Findings).
+- **One origin in production, Vite's proxy in development.** The dashboard server serves the
+  built page and `/events` on :8787, so there's no CORS. During development, Vite serves the
+  page on :5180 and forwards `/events`; its proxy drops the browser's connection on an error
+  instead of answering 502, which would make `EventSource` give up for good (see Findings).
+- **Status readings only while someone is watching**, every 2 s, without `verify`'s checksum,
+  which hashes both tables.
+- **127.0.0.1 only, no authentication.** The trace contains row keys and timings.
+- **The dashboard build runs in the pre-commit hook and in CI.** The dashboard has its own
+  TypeScript config (browser types, no Node types), so the root typecheck doesn't cover it:
+  a `process.env` in a shared module passed the root typecheck and all unit tests and failed
+  only the dashboard's `tsc`. Rejected: CI only, which finds such errors after pushing; the
+  build adds about 2 s to the hook.
 
 ## Findings
 
@@ -582,6 +663,44 @@ had all reached the consumer, the slot still showed 300,192 bytes of lag. It dro
 Debezium confirms a position to Postgres only when Connect saves its offsets, which it does
 every 60 s by default. So a nonzero slot lag doesn't mean events are stuck.
 
+**A reconnecting dashboard got exactly the lines it missed.** With the browser on the built
+page at :8787 and the generator making 120 changes 250 ms apart, the dashboard server was
+killed and started again 10.7 s later. The browser, retrying every 2 s, reconnected 1.4 s
+after the restart and was sent `resume from byte 1542000, 192 lines`. Byte 1,541,999 of the
+file is a newline, so the offset was a line start, and all 192 lines were timestamped
+between the kill and the reconnect: exactly the gap. The page showed `reconnecting` in amber,
+then `live` again, listed "newest 100 of 120" changes with none twice, and `npm run verify`
+converged (409 rows, equal checksums).
+
+**Vite's development proxy hid a dead server.** Killing the dashboard server mid-stream left
+the browser's connection through the proxy open with nothing behind it: `curl` through the
+proxy hung until its own 15 s timeout (exit code 28), and the browser never reconnected.
+With the server down, the proxy answered `502`, which makes `EventSource` stop retrying for
+good. The proxy now drops the browser's connection on any error: the same `curl` ended at
+3.5 s (exit code 18, transfer closed), and with the server down it got an empty reply (exit
+code 52), which `EventSource` treats as a network error and retries.
+
+**The URL parser stops `..`, but not encoded separators or drive letters.** With the
+check that the resolved path stays inside `dashboard/dist` removed, these requests resolved
+outside it: `/assets/..%2f..%2f..%2f` and `/..%5c..%5c` (`%2f` and `%5c` only become `/`
+and `\` after decoding), and `/C:/Windows/x.json` and `/%43:%2fWindows%2fx.json`, which
+Node's `resolve()` on Windows treats as absolute paths. Node's URL parser had already
+normalised `..`, `%2e%2e`, `.%2e` and literal backslashes before the server saw them. With the
+check in place, all of them are refused.
+
+**Matching each change to its generator commit needed an index.** The first version
+compared every change with every generator commit. On a synthetic trace of 3,600 changes
+(15 minutes at about 4 per second, the dashboard's full window), building the view took a
+median of 197 ms; looking commits up by transaction id brought it to 8.5 ms. A test written
+for the change (two quick updates of one row, where the commit closest in time belongs to
+the other transaction) showed that matching by time alone could pick the wrong commit;
+every earlier test still passed without the transaction id rule.
+
+**A new browser's catch-up is fast at this size.** The server reads the whole trace file to
+find where the 15-minute window starts. In the run behind the screenshot above, a browser
+that connected with 7,536 lines in its window was sent them in 103.6 ms (server's own log).
+That's one observation; the file was a few MB and is never rotated, so this grows with it.
+
 ## Known limitations
 
 These are the ones found so far; more will be added as the project grows.
@@ -676,6 +795,28 @@ These are the ones found so far; more will be added as the project grows.
 - **Concurrency is tested with one forced scenario, not under load.** The generator runs
   one transaction at a time; `npm run scenario:interleave` covers two specific overlaps
   (different rows, same row) with two connections. Many concurrent writers haven't been run.
+- **The dashboard is a local tool, not monitoring.** It listens on 127.0.0.1 with no
+  authentication, shows only what the processes on this machine write to the trace file, and
+  keeps nothing beyond the last 15 minutes in the browser. A production system would export
+  metrics and traces (OpenTelemetry, Prometheus, Grafana) and alert on them.
+- **The dashboard doesn't show errors.** A consumer that stopped on a poison message shows up
+  as consumer lag that doesn't go down; the reason is only in the consumer's terminal.
+- **No backpressure.** The server ignores `res.write`'s return value, so a browser that reads
+  slower than lines arrive makes Node buffer the difference. At these rates that's a few KB;
+  under load nothing would limit it.
+- **A connection that dies silently isn't detected.** The server sends a comment every 15 s,
+  but `EventSource` doesn't expose comments to the page, so if the network drops without
+  closing the connection, the page keeps showing `live`. Not tested. A named `ping` event
+  with a client-side timeout would catch it.
+- **The page needs its server.** While the dashboard server is down, an open page keeps
+  retrying and resumes when it's back, but a reload fails.
+- **The server detects a rewritten trace file only if it got shorter.** It then starts again
+  from byte 0. A file replaced by a longer one would be read on from the old offset,
+  possibly mid-line. Not tested.
+- **The trace file is never rotated.** It holds every run, and a new browser's catch-up reads
+  it whole (see Findings).
+- **The latency tiles use the browser's clock** for "the last 60 s", which is the host clock
+  only because the page is served on 127.0.0.1.
 
 ## License
 
