@@ -178,9 +178,10 @@ services:
     volumes:
       # The shared trace file, so the dashboard server and trace CLI on the host still read it.
       - ./logs:/app/logs
-    # A failure (dest-db down, a failed commit) exits with code 1. Restart up to 3 times so
-    # short outages recover, but not forever: an event the consumer can't map fails the same
-    # way on every attempt (a poison message), and then it should stay down for a person.
+    # An unreachable dest-db is retried inside the consumer for up to 4 minutes per message.
+    # Other failures (a failed commit, giving up on dest-db) exit with code 1: restart up to
+    # 3 times, but not forever: an event the consumer can't map fails the same way on every
+    # attempt (a poison message), and then it should stay down for a person.
     restart: on-failure:3
 
   # Optional web UI for browsing topics, messages, consumer groups and connectors.
