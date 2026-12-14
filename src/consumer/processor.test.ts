@@ -4,7 +4,14 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { UnmappableEventError, type Statement } from './mapping.ts';
-import { createProcessor, type Message, type ProcessorDeps, type TopicPartitionOffset } from './processor.ts';
+import {
+  backoffMs,
+  createProcessor,
+  type Message,
+  type ProcessorDeps,
+  type RetryDeps,
+  type TopicPartitionOffset,
+} from './processor.ts';
 
 const TOPIC = 'shop.public.orders';
 
@@ -37,6 +44,28 @@ function setup(overrides: Partial<ProcessorDeps> & { rowCount?: number } = {}) {
 }
 
 const commits = (calls: Call[]) => calls.filter((c) => 'commit' in c);
+
+/** An Error as pg throws one when dest-db's host doesn't resolve (the dest-db-down test). */
+const unreachable = () => Object.assign(new Error('getaddrinfo ENOTFOUND dest-db'), { code: 'ENOTFOUND' });
+
+/**
+ * Retry deps on a fake clock: sleep records its wait and moves the clock on at once, so a
+ * test runs minutes of backoff in milliseconds. ENOTFOUND is the only transient error.
+ */
+function fakeRetry(giveUpAfterMs = 240_000): RetryDeps & { sleeps: number[] } {
+  let clock = 0;
+  const sleeps: number[] = [];
+  return {
+    sleeps,
+    isTransient: (err) => (err as { code?: string }).code === 'ENOTFOUND',
+    giveUpAfterMs,
+    now: () => clock,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      clock += ms;
+    },
+  };
+}
 
 describe('processor', () => {
   it('writes, then commits offset + 1', async () => {
@@ -239,6 +268,95 @@ describe('processor', () => {
     await processor.eachMessage({ partition: 0, message: message('create.json', '7') });
 
     expect(seenInFlight).toBeNull();
+  });
+
+  describe('retrying an unreachable dest-db', () => {
+    it('retries a transient failure with backoff, then writes and commits once', async () => {
+      const retry = fakeRetry();
+      const lines: string[] = [];
+      const query = vi.fn()
+        .mockRejectedValueOnce(unreachable())
+        .mockRejectedValueOnce(unreachable())
+        .mockResolvedValue({ rowCount: 1 });
+      const { processor, deps } = setup({ query, retry, log: (line) => lines.push(line) });
+
+      await processor.eachMessage({ partition: 0, message: message('create.json', '7') });
+
+      expect(query).toHaveBeenCalledTimes(3);
+      expect(retry.sleeps).toEqual([500, 1000]);
+      expect(deps.commitOffsets).toHaveBeenCalledExactlyOnceWith([{ topic: TOPIC, partition: 0, offset: '8' }]);
+      expect(deps.onFailure).not.toHaveBeenCalled();
+      expect(processor.counts.applied).toBe(1);
+      expect(lines[0]).toBe('p0 offset 7: dest-db unreachable (getaddrinfo ENOTFOUND dest-db); retry 1 in 500 ms');
+      expect(lines.at(-1)).toMatch(/applied \(after 2 retries\); committed 8$/);
+    });
+
+    it('commits a retry that finds the write already applied (an attempt committed before its connection broke)', async () => {
+      const query = vi.fn().mockRejectedValueOnce(unreachable()).mockResolvedValue({ rowCount: 0 });
+      const { processor, deps } = setup({ query, retry: fakeRetry() });
+
+      await processor.eachMessage({ partition: 0, message: message('update-amount.json', '7') });
+
+      expect(processor.counts).toEqual({ applied: 0, stale: 1, tombstones: 0 });
+      expect(deps.commitOffsets).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not retry an error that is not transient', async () => {
+      const retry = fakeRetry();
+      const error = Object.assign(new Error('permission denied for table orders'), { code: '42501' });
+      const { processor, deps } = setup({ query: vi.fn().mockRejectedValue(error), retry });
+
+      await processor.eachMessage({ partition: 0, message: message('create.json', '7') });
+
+      expect(deps.query).toHaveBeenCalledTimes(1);
+      expect(retry.sleeps).toEqual([]);
+      expect(deps.onFailure).toHaveBeenCalledExactlyOnceWith('7', error);
+    });
+
+    it('gives up once giveUpAfterMs has passed, reporting a failure without committing', async () => {
+      const retry = fakeRetry(3000);
+      const { processor, deps } = setup({ query: vi.fn().mockRejectedValue(unreachable()), retry });
+
+      await processor.eachMessage({ partition: 0, message: message('create.json', '7') });
+
+      // Waits 500 + 1000 + 2000 = 3500 ms; the failure after that is past 3000 ms.
+      expect(retry.sleeps).toEqual([500, 1000, 2000]);
+      expect(deps.query).toHaveBeenCalledTimes(4);
+      expect(deps.commitOffsets).not.toHaveBeenCalled();
+      const [offset, err] = vi.mocked(deps.onFailure).mock.calls[0]!;
+      expect(offset).toBe('7');
+      expect((err as Error).message).toBe(
+        'dest-db still unreachable after 4 attempts over 4 s, giving up: getaddrinfo ENOTFOUND dest-db',
+      );
+    });
+
+    it('backs off 0.5 s, doubling, at most 5 s', () => {
+      expect([1, 2, 3, 4, 5, 6, 20].map(backoffMs)).toEqual([500, 1000, 2000, 4000, 5000, 5000, 5000]);
+    });
+
+    it('stop() ends the wait between retries at once: not committed, not a failure', async () => {
+      // A sleep that only ends when stop() aborts it, as a 5 s backoff would be cut short.
+      const retry: RetryDeps = {
+        ...fakeRetry(),
+        sleep: (_ms, signal) => new Promise((resolve) => signal.addEventListener('abort', () => resolve())),
+      };
+      const lines: string[] = [];
+      const { processor, deps } = setup({
+        query: vi.fn().mockRejectedValue(unreachable()),
+        retry,
+        log: (line) => lines.push(line),
+      });
+
+      const processing = processor.eachMessage({ partition: 0, message: message('create.json', '7') });
+      await new Promise((resolve) => setTimeout(resolve, 10)); // now waiting to retry
+      await processor.stop();
+      await processing;
+
+      expect(deps.query).toHaveBeenCalledTimes(1);
+      expect(deps.commitOffsets).not.toHaveBeenCalled();
+      expect(deps.onFailure).not.toHaveBeenCalled();
+      expect(lines.at(-1)).toBe('p0 offset 7: stopped while waiting to retry; not committed');
+    });
   });
 
   it('traces received, applied and committed with the ids that link them to the source change', async () => {

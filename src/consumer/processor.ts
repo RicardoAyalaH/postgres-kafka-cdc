@@ -7,6 +7,9 @@
 // - A stale write (0 rows: the LSN guard refused it) and a tombstone are still committed.
 // - Source columns outside the contract are not copied; each new set of them is logged
 //   once, so a schema change on the source is visible without stopping the replica.
+// - A write that fails with a transient error (dest-db unreachable) is retried in place,
+//   with backoff, until it succeeds, `giveUpAfterMs` passes, or stop() is called. Safe
+//   because of the LSN guard: an attempt that did commit makes the retry stale.
 // - eachMessage never throws (see the comment on it). A failure calls onFailure once, and
 //   from then on no message is written or committed, so the next run resumes from the last
 //   committed offset.
@@ -36,7 +39,26 @@ export interface ProcessorDeps {
    * process here; --slow-write-ms pauses here so a Ctrl+C lands mid-message.
    */
   afterWrite?: (outcome: string) => Promise<void> | void;
+  /** Retrying writes that fail with a transient error. Omitted: every failure is final. */
+  retry?: RetryDeps;
 }
+
+export interface RetryDeps {
+  isTransient: (err: unknown) => boolean;
+  /** Once this long has passed since the message's first attempt, a failure is final. */
+  giveUpAfterMs: number;
+  /** Resolves after ms, or as soon as signal aborts (stop() aborts it). */
+  sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+  now: () => number;
+}
+
+/** Wait before the next attempt: 0.5 s, doubling, at most 5 s. */
+export function backoffMs(failedAttempts: number): number {
+  return Math.min(500 * 2 ** (failedAttempts - 1), 5000);
+}
+
+/** stop() was called while a write was waiting to be retried: not a failure. */
+class StoppedWhileRetrying extends Error {}
 
 export interface Processor {
   eachMessage: (payload: { partition: number; message: Message }) => Promise<void>;
@@ -57,14 +79,41 @@ function debeziumTimes(value: unknown): { sourceTsMs?: number; debeziumTsMs?: nu
 }
 
 export function createProcessor(deps: ProcessorDeps): Processor {
-  const { topic, query, commitOffsets, trace, log, onFailure, afterWrite } = deps;
+  const { topic, query, commitOffsets, trace, log, onFailure, afterWrite, retry } = deps;
   const counts = { applied: 0, stale: 0, tombstones: 0 };
   let stopping = false;
+  // Aborted by stop(), to cut short a wait between retries.
+  const stopSignal = new AbortController();
   let inFlight: Promise<void> | null = null;
   let inFlightOffset: string | null = null;
   // The last set of ignored columns logged, so the log gets one line per schema change
   // rather than one per event.
   let reportedIgnored = '';
+
+  /** Runs the write, retrying transient failures. Returns the result and how many retries it took. */
+  async function write(statement: Statement, label: string): Promise<{ rowCount: number | null; retries: number }> {
+    const started = retry?.now() ?? 0;
+    for (let failed = 0; ; failed++) {
+      try {
+        return { ...(await query(statement)), retries: failed };
+      } catch (err) {
+        if (!retry || !retry.isTransient(err)) throw err;
+        const elapsed = retry.now() - started;
+        if (elapsed >= retry.giveUpAfterMs) {
+          throw new Error(
+            `dest-db still unreachable after ${failed + 1} attempts over ${Math.round(elapsed / 1000)} s, giving up: ` +
+              (err as Error).message,
+            { cause: err },
+          );
+        }
+        if (stopping) throw new StoppedWhileRetrying();
+        const delay = backoffMs(failed + 1);
+        log(`${label}: dest-db unreachable (${(err as Error).message}); retry ${failed + 1} in ${delay} ms`);
+        await retry.sleep(delay, stopSignal.signal);
+        if (stopping) throw new StoppedWhileRetrying();
+      }
+    }
+  }
 
   async function handle(partition: number, message: Message): Promise<void> {
     const value: unknown = message.value === null ? null : JSON.parse(message.value.toString('utf8'));
@@ -99,14 +148,15 @@ export function createProcessor(deps: ProcessorDeps): Processor {
       counts.tombstones++;
       outcome = 'tombstone, nothing to write';
     } else {
-      const { rowCount } = await query(mapped.statement);
+      const { rowCount, retries } = await write(mapped.statement, `p${partition} offset ${message.offset}`);
       // 1 row: the change was newer than the row's source_lsn. 0 rows: the guard's WHERE was
       // false, so this change (or a newer one) had already been applied.
       const applied = rowCount === 1;
       counts[applied ? 'applied' : 'stale']++;
       trace({ hop: 'dest.applied', ...ids, detail: { ...where, result: applied ? 'applied' : 'stale' } });
       outcome = `${mapped.op} id=${mapped.id} lsn=${mapped.lsn} tx=${mapped.txId} → ` +
-        (applied ? 'applied' : 'stale, skipped by LSN guard');
+        (applied ? 'applied' : 'stale, skipped by LSN guard') +
+        (retries > 0 ? ` (after ${retries} ${retries === 1 ? 'retry' : 'retries'})` : '');
       await afterWrite?.(`p${partition} offset ${message.offset}: ${outcome}`);
     }
 
@@ -136,6 +186,11 @@ export function createProcessor(deps: ProcessorDeps): Processor {
       try {
         await inFlight;
       } catch (err) {
+        if (err instanceof StoppedWhileRetrying) {
+          // A shutdown, not a failure: not committed, so the next run retries this message.
+          log(`p${partition} offset ${message.offset}: stopped while waiting to retry; not committed`);
+          return;
+        }
         stopping = true;
         // The failed message has finished: clear it before reporting, so a shutdown started
         // from onFailure doesn't report it as still in flight.
@@ -150,6 +205,7 @@ export function createProcessor(deps: ProcessorDeps): Processor {
 
     async stop() {
       stopping = true;
+      stopSignal.abort(); // ends a wait between retries now, not after the backoff
       await inFlight?.catch(() => {}); // its failure, if any, was already reported
     },
   };
