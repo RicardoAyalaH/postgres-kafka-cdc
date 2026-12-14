@@ -4,8 +4,9 @@
 // after, so a crash between the two redelivers the message. That is harmless because
 // every statement is guarded by the row's source LSN (see mapping.ts and db/dest/init).
 //
-// Any failure stops the process without committing (see `fail` below); restarting it
-// resumes from the last committed offset.
+// A write that fails because dest-db is unreachable is retried in place for up to
+// DEST_RETRY_GIVE_UP_MS. Any other failure, or giving up, stops the process without
+// committing (see `fail` below); restarting it resumes from the last committed offset.
 //
 // Flags: --crash-after-write  fault injection for the crash test: exits right after the
 //                             first write of this run, before committing its offset.
@@ -16,8 +17,10 @@
 import './check-node.ts'; // first: must run before the Kafka client loads its native binary
 import kafka from '@confluentinc/kafka-javascript';
 import pg from 'pg';
+import { setTimeout as sleepFor } from 'node:timers/promises';
 import { createTraceWriter } from '../shared/trace.ts';
 import { createProcessor } from './processor.ts';
+import { isTransientDbError } from './transient.ts';
 
 const { Kafka, logLevel } = kafka.KafkaJS;
 
@@ -35,6 +38,12 @@ const BROKERS = (process.env.KAFKA_BROKERS ?? 'localhost:29092').split(',');
 // Committed offsets are stored per group id. A new group id has none, so it starts from
 // the beginning of the topic (fromBeginning below): a full replay.
 const GROUP_ID = requireEnv('CONSUMER_GROUP_ID');
+// How long one message may wait for an unreachable dest-db before the consumer exits (and
+// Compose's `restart: on-failure:3` takes over). Below the Kafka client's
+// max.poll.interval.ms (default 300 s): it marks prefetched messages stale when one
+// eachMessage call runs longer, and we haven't tested that path. Worst case per message is
+// this plus one backoff (5 s) and one connect timeout (5 s).
+const DEST_RETRY_GIVE_UP_MS = 240_000;
 const CRASH_AFTER_WRITE = process.argv.includes('--crash-after-write');
 const SLOW_WRITE_MS = parseSlowWriteMs(process.argv);
 
@@ -120,6 +129,13 @@ const processor = createProcessor({
   log: (line) => console.log(line),
   onFailure: (offset, err) => fail(offset, err),
   afterWrite: afterWriteHook(),
+  retry: {
+    isTransient: isTransientDbError,
+    giveUpAfterMs: DEST_RETRY_GIVE_UP_MS,
+    now: () => Date.now(),
+    // Rejects with AbortError when shutdown aborts it; that just ends the wait early.
+    sleep: (ms, signal) => sleepFor(ms, undefined, { signal }).catch(() => {}),
+  },
 });
 
 // ---------- Shutdown ----------
@@ -130,10 +146,12 @@ async function shutdown(reason: string, exitCode: number): Promise<void> {
   if (stopping) return;
   stopping = true;
   const waitingFor = processor.inFlightOffset;
-  console.log(
-    `consumer: stopping (${reason})` +
-      (waitingFor === null ? ', no message in flight' : `, waiting for offset ${waitingFor} to finish`),
-  );
+  // After a failure the failed message is no longer in flight; saying "no message in
+  // flight" there read as if nothing had failed, so that note is only for signals.
+  const inFlightNote = waitingFor !== null
+    ? `, waiting for offset ${waitingFor} to finish`
+    : exitCode === 0 ? ', no message in flight' : '';
+  console.log(`consumer: stopping (${reason})${inFlightNote}`);
   // Watchdog: if a clean close hangs, exit anyway. Correctness doesn't depend on it (the
   // committed offset is already right); the cost is that the broker only drops this member
   // after its session timeout, so the next start waits for the partition.
@@ -162,7 +180,7 @@ async function shutdown(reason: string, exitCode: number): Promise<void> {
  */
 function fail(offset: string, err: unknown): void {
   console.error(`consumer: failed at offset ${offset}, not committed: ${(err as Error).stack ?? err}`);
-  void shutdown('error', 1);
+  void shutdown(`error at offset ${offset}`, 1);
 }
 
 let signals = 0;
